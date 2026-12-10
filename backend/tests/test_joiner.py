@@ -2,7 +2,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from app import joiner
+from app import joiner, main
 from app.store import Session
 
 
@@ -87,6 +87,39 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(joiner._plan("auto", True), ["guest", "guest", "account"])
         self.assertEqual(joiner._plan("account", True), ["account", "account"])
         self.assertEqual(joiner._plan("guest", True)[0], "guest")
+
+
+class GoogleMeetAuthTests(unittest.TestCase):
+    def setUp(self):
+        main._google_auth_process = None
+        main._google_auth_state = "unknown"
+        main._google_auth_message = "Connect or verify the Google account used for this user's meetings."
+
+    def test_status_needs_login_without_profile(self):
+        with patch("app.main.bot_profile_ready", return_value=False):
+            status = main.google_meet_auth_status(Mock())
+        self.assertEqual(status["status"], "needs_login")
+
+    def test_status_connected_with_profile(self):
+        with patch("app.main.bot_profile_ready", return_value=True):
+            status = main.google_meet_auth_status(Mock())
+        self.assertEqual(status["status"], "connected")
+
+    def test_login_launches_bot_login_process(self):
+        process = Mock()
+        process.poll.return_value = None
+        thread = Mock()
+
+        with patch("app.main.subprocess.Popen", return_value=process) as popen, \
+             patch("app.main.threading.Thread", return_value=thread):
+            status = main.start_google_meet_auth(Mock())
+
+        popen.assert_called_once()
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0][-2:], ["-m", "app.bot_login"])
+        self.assertEqual(kwargs["cwd"], main.BACKEND_DIR)
+        thread.start.assert_called_once()
+        self.assertEqual(status["status"], "authenticating")
 
 
 @patch("app.joiner._sleep", lambda *a, **k: None)

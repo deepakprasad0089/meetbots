@@ -1,7 +1,11 @@
 import io
 import re
+import subprocess
+import sys
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, FastAPI, File, HTTPException, Response, UploadFile
@@ -11,6 +15,7 @@ from pypdf import PdfReader
 from sqlalchemy.orm import Session as DB
 
 from . import scheduler
+from .browser import bot_profile_ready
 from .db import Agent, Meeting, User, init_db, utcnow
 from .security import current_user, get_db, hash_password, make_token, verify_password
 from .store import store
@@ -40,6 +45,35 @@ app.add_middleware(
 
 def iso(dt: datetime | None) -> str | None:
     return dt.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z") if dt else None
+
+
+_google_auth_lock = threading.Lock()
+_google_auth_process: subprocess.Popen | None = None
+_google_auth_state = "unknown"
+_google_auth_message = "Connect or verify the Google account used for this user's meetings."
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+
+def _watch_google_auth_process(process: subprocess.Popen) -> None:
+    global _google_auth_process, _google_auth_state, _google_auth_message
+    exit_code = process.wait()
+    with _google_auth_lock:
+        if exit_code == 0:
+            _google_auth_state = "connected"
+            _google_auth_message = "Google account is connected."
+        else:
+            _google_auth_state = "needs_login"
+            _google_auth_message = "Google sign-in was not completed. Try connecting again."
+        if _google_auth_process is process:
+            _google_auth_process = None
+
+
+def _refresh_google_auth_process() -> None:
+    global _google_auth_process
+    with _google_auth_lock:
+        process = _google_auth_process
+    if process is not None and process.poll() is not None:
+        _watch_google_auth_process(process)
 
 
 # ---------- auth ----------
@@ -87,6 +121,65 @@ def login(body: Login, db: DB = Depends(get_db)):
 @app.get("/api/me")
 def me(user: User = Depends(current_user)):
     return user_out(user)
+
+
+# ---------- Google Meet account ----------
+@app.get("/api/google-meet-auth/status")
+def google_meet_auth_status(user: User = Depends(current_user)):
+    global _google_auth_process
+    _refresh_google_auth_process()
+    with _google_auth_lock:
+        state = _google_auth_state
+        message = _google_auth_message
+        process = _google_auth_process
+
+    if process is not None or state in ("starting", "authenticating"):
+        return {"status": "authenticating", "message": "Sign-in in progress. Complete the prompts in the Chrome window."}
+    if state == "error":
+        return {"status": "error", "message": message}
+    if state == "needs_login":
+        return {"status": "needs_login", "message": message}
+    if bot_profile_ready():
+        return {"status": "connected", "message": "Google account is connected."}
+    return {"status": "needs_login", "message": "Sign in to Google to connect the meeting account."}
+
+
+@app.post("/api/google-meet-auth/login")
+def start_google_meet_auth(user: User = Depends(current_user)):
+    global _google_auth_process, _google_auth_state, _google_auth_message
+    _refresh_google_auth_process()
+    with _google_auth_lock:
+        if _google_auth_process is not None and _google_auth_process.poll() is None:
+            return {
+                "status": "authenticating",
+                "message": "Sign-in is already in progress in the Chrome window.",
+            }
+
+        _google_auth_state = "starting"
+        _google_auth_message = "Opening Chrome for Google sign-in."
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "app.bot_login"],
+                cwd=BACKEND_DIR,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            _google_auth_process = process
+            _google_auth_state = "authenticating"
+            _google_auth_message = "Sign-in in progress. Complete the prompts in the Chrome window."
+        except OSError as exc:
+            _google_auth_process = None
+            _google_auth_state = "error"
+            _google_auth_message = f"Could not open Google sign-in: {exc}"
+            return {"status": "error", "message": _google_auth_message}
+
+    threading.Thread(
+        target=_watch_google_auth_process,
+        args=(process,),
+        daemon=True,
+        name="google-meet-auth",
+    ).start()
+    return {"status": "authenticating", "message": _google_auth_message}
 
 
 # ---------- agents ----------
@@ -314,3 +407,6 @@ def screenshot(meeting_id: int, user: User = Depends(current_user), db: DB = Dep
     if not s or not s.screenshot:
         raise HTTPException(404, "No screenshot yet")
     return Response(s.screenshot, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+

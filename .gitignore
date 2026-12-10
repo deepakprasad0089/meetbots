@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Node.js and frontend builds
+node_modules/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Local databases and runtime data
+*.db
+*.sqlite
+*.sqlite3
+backend/debug/
+
+# Logs and debug output
+*.log
+logs/
+debug/
+
+# IDE and editor files
+.idea/
+.vscode/
+*.iml
+
+# OS-generated files
+.DS_Store
+Thumbs.db

@@ -15,7 +15,9 @@ Playwright's sync API runs in a worker thread (one per session).
 from __future__ import annotations
 
 import contextlib
+import asyncio
 import os
+import queue
 import re
 import shutil
 import threading
@@ -23,7 +25,9 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .audio_recorder import WindowsAudioRecorder
+from .audio_recorder import PulseAudioRecorder, WindowsAudioRecorder
+from .agent.graph import create_reply, is_invoked
+from .agent.voice import GeminiLiveSpeaker
 from .transcription.gemini_live import GeminiLiveTranscriber
 from .participant_tracker import ParticipantTracker
 
@@ -39,6 +43,7 @@ JOIN_MODE = os.environ.get("MR_JOIN_MODE", "auto").lower()  # auto | guest | acc
 RE_JOIN = re.compile(r"^(ask to join|ask to join anyway|join now|join anyway|join the call now)", re.I)
 RE_CONTINUE_GUEST = re.compile(r"^continue as guest", re.I)
 RE_MUTE = re.compile(r"turn off (microphone|camera)", re.I)
+RE_MIC_ON = re.compile(r"turn on microphone", re.I)
 RE_NO_MEDIA = re.compile(r"continue without (microphone|camera)", re.I)
 RE_DISMISS = re.compile(r"^(got it|dismiss)$", re.I)
 RE_LEAVE = re.compile(r"leave call", re.I)
@@ -227,13 +232,22 @@ def _prejoin(page: Page, s: Session, mode: str = "guest") -> None:
 
     s.set_status("joining")
     muted = 0
+    mic_enabled = s.can_speak and s.behavior == "active"
+    if mic_enabled:
+        _click_if_present(page, RE_MIC_ON)
     for btn in page.get_by_role("button", name=RE_MUTE).all():
         try:
+            label = (btn.get_attribute("aria-label") or btn.inner_text() or "").lower()
+            if "microphone" in label and mic_enabled:
+                continue
             btn.click(timeout=2000)
             muted += 1
         except Exception:
             pass
-    s.log("Microphone and camera are off" if muted else "No mic/camera controls shown, so none are active")
+    if mic_enabled:
+        s.log("Microphone is enabled for invoked replies; camera is off" if muted else "Microphone is enabled for invoked replies")
+    else:
+        s.log("Microphone and camera are off" if muted else "No mic/camera controls shown, so none are active")
 
     _snapshot(page, s)
     join_btn = page.get_by_role("button", name=RE_JOIN).first
@@ -276,6 +290,10 @@ def _watch(page: Page, s: Session) -> str:
 
     transcriber = None
     recorder = None
+    speaker_service = None
+    reply_queue: queue.Queue[dict | None] = queue.Queue(maxsize=8)
+    reply_shutdown = threading.Event()
+    reply_thread = None
     audio_started = False
     capture_errors = 0
 
@@ -313,6 +331,16 @@ def _watch(page: Page, s: Session) -> str:
                 is_final=True,
             ):
                 s.log(f"Transcript: {message}")
+                if (
+                    speaker not in {s.agent_name, "Bot", "Agent"}
+                    and s.can_speak
+                    and s.behavior == "active"
+                    and is_invoked(message, s.agent_name)
+                ):
+                    try:
+                        reply_queue.put_nowait({"question": message, "speaker": speaker})
+                    except queue.Full:
+                        s.log("Agent is busy; skipping this utterance", "warn")
         elif event_type == "assistant" and message:
             if s.add_transcript(
                 message,
@@ -363,6 +391,52 @@ def _watch(page: Page, s: Session) -> str:
 
                     participant_tracker.start()
 
+                    if s.can_speak and s.behavior == "active":
+                        speaker_service = GeminiLiveSpeaker(on_error=lambda msg: s.log(f"Gemini Live speech: {msg}", "warn"))
+
+                        def answer_worker():
+                            while not s.stop.is_set() and not reply_shutdown.is_set():
+                                try:
+                                    item = reply_queue.get(timeout=0.5)
+                                except queue.Empty:
+                                    continue
+                                if item is None:
+                                    break
+                                context = "\n".join(
+                                    f"{entry['speaker']}: {entry['text']}"
+                                    for entry in s.transcript[-12:]
+                                )
+                                try:
+                                    answer = asyncio.run(create_reply({
+                                        "user_id": s.user_id,
+                                        "agent_id": s.agent_id,
+                                        "agent_name": s.agent_name,
+                                        "role": s.agent_role,
+                                        "mode": s.agent_mode,
+                                        "instructions": s.agent_instructions,
+                                        "meeting_instructions": s.meeting_instructions,
+                                        "question": item["question"],
+                                        "transcript": context,
+                                    }))
+                                    if reply_shutdown.is_set():
+                                        break
+                                    if not answer:
+                                        continue
+                                    if not speaker_service._running:
+                                        speaker_service.start()
+                                    s.add_transcript(answer, speaker=s.agent_name)
+                                    s.log(f"{s.agent_name}: {answer}")
+                                    speaker_service.speak(answer)
+                                except Exception as exc:
+                                    s.log(f"Agent response failed: {exc}", "warn")
+
+                        reply_thread = threading.Thread(
+                            target=answer_worker,
+                            daemon=True,
+                            name=f"agent-replies-{s.meeting_id}",
+                        )
+                        reply_thread.start()
+
                     try:
                         transcriber = GeminiLiveTranscriber(
                             on_transcript=on_transcript,
@@ -371,7 +445,8 @@ def _watch(page: Page, s: Session) -> str:
                         )
                         transcriber.start()
 
-                        recorder = WindowsAudioRecorder(
+                        recorder_type = WindowsAudioRecorder if os.name == "nt" else PulseAudioRecorder
+                        recorder = recorder_type(
                             on_audio=on_audio,
                             sample_rate=16000,
                             chunk_duration=0.2,
@@ -468,6 +543,15 @@ def _watch(page: Page, s: Session) -> str:
         if transcriber:
             with contextlib.suppress(Exception):
                 transcriber.stop()
+
+        reply_shutdown.set()
+        if reply_thread and reply_thread.is_alive():
+            with contextlib.suppress(queue.Full):
+                reply_queue.put_nowait(None)
+            reply_thread.join(timeout=2)
+        if speaker_service:
+            with contextlib.suppress(Exception):
+                speaker_service.stop()
 
         with contextlib.suppress(Exception):
             participant_tracker.stop()

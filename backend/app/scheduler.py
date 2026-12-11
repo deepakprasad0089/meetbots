@@ -95,6 +95,15 @@ def _start(m: Meeting, agent: Agent, remaining_s: int) -> None:
         headless=HEADLESS,
         profile_dir=str(bot_profile_dir(m.user_id)),
         meeting_id=m.id,
+        user_id=m.user_id,
+        agent_id=agent.id,
+        agent_name=agent.name,
+        agent_role=agent.role,
+        agent_mode=agent.mode,
+        agent_instructions=agent.instructions,
+        meeting_instructions=m.specific_instructions,
+        can_speak=agent.can_speak,
+        behavior=m.behavior,
         deadline=time.time() + remaining_s,
     )
     s.log(f'Starting "{m.title}" with agent {agent.name}')

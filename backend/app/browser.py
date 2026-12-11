@@ -8,7 +8,11 @@ We do the same. None of this bypasses the lobby or host admission.
 """
 from __future__ import annotations
 
+import contextlib
 import os
+import errno
+import re
+import socket
 import tempfile
 import threading
 from pathlib import Path
@@ -66,10 +70,47 @@ def new_guest_profile_dir() -> str:
     return tempfile.mkdtemp(prefix="mr-guest-")
 
 
+def _clear_stale_chrome_lock(user_data_dir: str, log: Log) -> None:
+    """Remove Chrome's singleton files only when their recorded owner is gone."""
+    if os.name == "nt":
+        return
+
+    profile = Path(user_data_dir)
+    lock = profile / "SingletonLock"
+    if not lock.is_symlink():
+        return
+
+    try:
+        target = os.readlink(lock)
+    except OSError:
+        return
+    match = re.match(r"^(?P<host>.+)-(?P<pid>\d+)$", Path(target).name)
+    if not match:
+        return
+
+    owner_host = match.group("host")
+    owner_pid = int(match.group("pid"))
+    stale = owner_host != socket.gethostname()
+    if not stale:
+        try:
+            os.kill(owner_pid, 0)
+            return
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                stale = True
+            else:
+                return
+
+    if stale:
+        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            with contextlib.suppress(FileNotFoundError, OSError):
+                (profile / name).unlink()
+        log("Removed stale Chrome profile lock from a stopped container", "warn")
+
+
 def launch_args() -> list[str]:
     args = [
         "--disable-blink-features=AutomationControlled",
-        "--use-fake-device-for-media-stream",  # a mic/camera exists, so Meet shows normal controls
         "--use-fake-ui-for-media-stream",      # no permission popup
         "--autoplay-policy=no-user-gesture-required",
         "--disable-dev-shm-usage",
@@ -84,6 +125,7 @@ def launch_args() -> list[str]:
 
 def open_context(playwright: Playwright, user_data_dir: str, headless: bool, log: Log) -> BrowserContext:
     """Launch real Chrome when installed, else bundled Chromium."""
+    _clear_stale_chrome_lock(user_data_dir, log)
     kwargs = dict(
         user_data_dir=user_data_dir,
         headless=headless,

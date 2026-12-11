@@ -23,8 +23,49 @@ from .browser import bot_profile_dir, open_context
 MEET_HOME = "https://meet.google.com/"
 
 
-def _signed_in(page) -> bool:
-    host = (urlparse(page.url).hostname or "").lower()
+def _has_google_session(ctx) -> bool:
+    """Detect the authenticated Google profile cookies without reading their values."""
+    try:
+        cookies = ctx.cookies()
+    except Exception:
+        return False
+    session_names = {
+        "SID", "HSID", "SSID", "APISID", "SAPISID", "LSID",
+        "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PAPISID", "__Secure-3PAPISID",
+    }
+    return any(
+        cookie.get("name") in session_names and "google.com" in cookie.get("domain", "")
+        for cookie in cookies
+    )
+
+
+def _waiting_for_google_challenge(page) -> bool:
+    """Do not navigate away while Google is still asking for a password or MFA."""
+    try:
+        password = page.locator('input[type="password"]')
+        if password.count() and password.first.is_visible():
+            return True
+        body = page.locator("body").inner_text(timeout=1000).lower()
+    except Exception:
+        return True
+    return any(phrase in body for phrase in (
+        "2-step verification", "verify it's you", "enter the code", "confirm it's you",
+        "choose an account", "couldn't sign you in",
+    ))
+
+
+def _signed_in(ctx, page) -> bool:
+    parsed = urlparse(page.url)
+    host = (parsed.hostname or "").lower()
+    has_session = _has_google_session(ctx)
+    if host == "meet.google.com" and has_session:
+        return True
+    if host != "meet.google.com" and has_session and not _waiting_for_google_challenge(page):
+        try:
+            page.goto(MEET_HOME, wait_until="domcontentloaded", timeout=20_000)
+            host = (urlparse(page.url).hostname or "").lower()
+        except Exception:
+            return False
     if host != "meet.google.com":
         return False
     try:
@@ -50,8 +91,8 @@ def main(argv: list[str]) -> int:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.goto(MEET_HOME, wait_until="domcontentloaded", timeout=45_000)
             time.sleep(2)
-            if _signed_in(page):
-                print(f"Signed in. Profile: {profile}")
+            if _signed_in(ctx, page):
+                print("Google session verified; closing the sign-in browser and saving the profile.", flush=True)
                 return 0
             if check:
                 print("Not signed in. Run `python -m app.bot_login` and sign in.")
@@ -60,8 +101,8 @@ def main(argv: list[str]) -> int:
             deadline = time.time() + 15 * 60
             while time.time() < deadline:
                 for pg in ctx.pages:
-                    if _signed_in(pg):
-                        print(f"Signed in. Profile saved at {profile}")
+                    if _signed_in(ctx, pg):
+                        print("Google session verified; closing the sign-in browser and saving the profile.", flush=True)
                         return 0
                 time.sleep(1)
             print("Sign-in was not completed within 15 minutes.")

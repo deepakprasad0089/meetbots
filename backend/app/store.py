@@ -25,6 +25,15 @@ class Session:
     headless: bool
     profile_dir: str | None = None
     meeting_id: int | None = None
+    user_id: int | None = None
+    agent_id: int | None = None
+    agent_name: str = "Agent"
+    agent_role: str = ""
+    agent_mode: str = "general"
+    agent_instructions: str = ""
+    meeting_instructions: str = ""
+    can_speak: bool = False
+    behavior: str = "listen_only"
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     status: str = "queued"
     stage: int = 0

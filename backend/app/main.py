@@ -1,10 +1,12 @@
 import io
+import contextlib
 import os
 import re
 import signal
 import subprocess
 import sys
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,7 +59,9 @@ _google_auth_lock = threading.Lock()
 _google_auth_processes: dict[int, subprocess.Popen] = {}
 _google_auth_states: dict[int, str] = {}
 _google_auth_messages: dict[int, str] = {}
+_google_auth_started_at: dict[int, float] = {}
 _google_auth_owner: int | None = None
+GOOGLE_AUTH_TIMEOUT_S = 15 * 60
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
@@ -65,6 +69,9 @@ def _watch_google_auth_process(user_id: int, process: subprocess.Popen) -> None:
     global _google_auth_owner
     exit_code = process.wait()
     with _google_auth_lock:
+        # A stale process watcher must not clear a newer sign-in for the same user.
+        if _google_auth_processes.get(user_id) is not process:
+            return
         if exit_code == 0:
             _google_auth_states[user_id] = "connected"
             _google_auth_messages[user_id] = "Google account is connected."
@@ -73,9 +80,59 @@ def _watch_google_auth_process(user_id: int, process: subprocess.Popen) -> None:
             _google_auth_messages[user_id] = "Google sign-in was not completed. Try connecting again."
         if _google_auth_processes.get(user_id) is process:
             _google_auth_processes.pop(user_id, None)
+            _google_auth_started_at.pop(user_id, None)
             if _google_auth_owner == user_id:
                 _google_auth_owner = None
             set_profile_auth_in_progress(user_id, False)
+
+
+def _clear_stale_google_auth_owner() -> None:
+    """Release the shared browser slot if its owning process has already exited."""
+    global _google_auth_owner
+    timed_out = False
+    with _google_auth_lock:
+        owner = _google_auth_owner
+        if owner is None:
+            return
+        process = _google_auth_processes.get(owner)
+        if process is not None and process.poll() is None:
+            started_at = _google_auth_started_at.get(owner, time.monotonic())
+            if time.monotonic() - started_at < GOOGLE_AUTH_TIMEOUT_S:
+                return
+            timed_out = True
+    if timed_out and process is not None:
+        try:
+            if os.name == "nt":
+                process.terminate()
+            else:
+                os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            if os.name == "nt":
+                with contextlib.suppress(OSError):
+                    process.kill()
+            else:
+                with contextlib.suppress(OSError):
+                    os.killpg(process.pid, signal.SIGKILL)
+        _watch_google_auth_process(owner, process)
+        with _google_auth_lock:
+            if _google_auth_states.get(owner) != "connected":
+                _google_auth_states[owner] = "needs_login"
+                _google_auth_messages[owner] = "The sign-in window timed out and was closed. Try connecting again."
+        return
+    if process is not None:
+        _watch_google_auth_process(owner, process)
+        return
+    with _google_auth_lock:
+        if _google_auth_owner != owner or _google_auth_processes.get(owner) is not None:
+            return
+        _google_auth_processes.pop(owner, None)
+        _google_auth_started_at.pop(owner, None)
+        _google_auth_owner = None
+        set_profile_auth_in_progress(owner, False)
+        if _google_auth_states.get(owner) in ("starting", "authenticating"):
+            _google_auth_states[owner] = "needs_login"
+            _google_auth_messages[owner] = "The previous sign-in browser closed before sign-in finished. Try connecting again."
 
 
 def _refresh_google_auth_process(user_id: int) -> None:
@@ -135,6 +192,7 @@ def me(user: User = Depends(current_user)):
 # ---------- Google Meet account ----------
 @app.get("/api/google-meet-auth/status")
 def google_meet_auth_status(user: User = Depends(current_user)):
+    _clear_stale_google_auth_owner()
     _refresh_google_auth_process(user.id)
     with _google_auth_lock:
         state = _google_auth_states.get(user.id, "unknown")
@@ -155,6 +213,7 @@ def google_meet_auth_status(user: User = Depends(current_user)):
 @app.post("/api/google-meet-auth/login")
 def start_google_meet_auth(response: Response, user: User = Depends(current_user), db: DB = Depends(get_db)):
     global _google_auth_owner
+    _clear_stale_google_auth_owner()
     _refresh_google_auth_process(user.id)
     active_meeting = db.query(Meeting).filter(Meeting.user_id == user.id, Meeting.status == "running").first()
     if active_meeting:
@@ -187,11 +246,10 @@ def start_google_meet_auth(response: Response, user: User = Depends(current_user
             process = subprocess.Popen(
                 [sys.executable, "-m", "app.bot_login", "--profile-dir", str(profile_dir)],
                 cwd=BACKEND_DIR,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
                 **process_options,
             )
             _google_auth_processes[user.id] = process
+            _google_auth_started_at[user.id] = time.monotonic()
             _google_auth_states[user.id] = "authenticating"
             _google_auth_messages[user.id] = "Sign-in in progress. Complete the prompts in the Chrome window."
             _set_browser_ticket(response, user.id)
@@ -199,6 +257,7 @@ def start_google_meet_auth(response: Response, user: User = Depends(current_user
             _google_auth_owner = None
             set_profile_auth_in_progress(user.id, False)
             _google_auth_processes.pop(user.id, None)
+            _google_auth_started_at.pop(user.id, None)
             _google_auth_states[user.id] = "error"
             _google_auth_messages[user.id] = f"Could not open Google sign-in: {exc}"
             return {"status": "error", "message": _google_auth_messages[user.id]}

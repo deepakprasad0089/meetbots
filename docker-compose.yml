@@ -3,18 +3,38 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+    env_file:
+      - ./backend/.env
     environment:
       MR_SECRET: ${MR_SECRET:?Set MR_SECRET in the .env file}
       MR_COOKIE_SECURE: ${MR_COOKIE_SECURE:-1}
       MR_BOT_PROFILES_DIR: /data/google-profiles
-      MR_BROWSER_CHANNEL: chromium
-      MR_HEADLESS: "1"
+      MR_BROWSER_CHANNEL: chrome
+      MR_HEADLESS: "0"
       MR_DATABASE_URL: sqlite:////app/backend/data/data.db
-      MR_JOIN_MODE: ${MR_JOIN_MODE:-auto}
+      MR_JOIN_MODE: ${MR_JOIN_MODE:-guest}
+      MCP_SERVER_URL: http://mcp:8001/mcp
     volumes:
       - meetbots-data:/app/backend/data
       - google-profiles:/data/google-profiles
     shm_size: "1gb"
+    depends_on:
+      - mcp
+    networks:
+      - app
+      - agent-internal
+
+  mcp:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    entrypoint: ["python", "-m", "app.agent.mcp_server"]
+    environment:
+      MR_DATABASE_URL: sqlite:///file:/app/backend/data/data.db?mode=ro&uri=true
+    volumes:
+      - meetbots-data:/app/backend/data
+    networks:
+      - agent-internal
 
   frontend:
     build:
@@ -24,7 +44,14 @@ services:
       - backend
     ports:
       - "${FRONTEND_PORT:-5173}:80"
+    networks:
+      - app
 
 volumes:
   meetbots-data:
   google-profiles:
+
+networks:
+  app:
+  agent-internal:
+    internal: true

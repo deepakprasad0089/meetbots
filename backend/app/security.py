@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session as DB
 
 from .db import SessionLocal, User
 
-SECRET = os.environ.get("MR_SECRET", "dev-secret-change-me-use-a-long-random-value-in-production")
+SECRET = os.environ["MR_SECRET"]
 ALGO = "HS256"
 
 
@@ -30,7 +30,27 @@ def verify_password(pw: str, stored: str) -> bool:
 
 def make_token(user_id: int) -> str:
     exp = datetime.now(timezone.utc) + timedelta(days=7)
-    return jwt.encode({"sub": str(user_id), "exp": exp}, SECRET, algorithm=ALGO)
+    return jwt.encode({"sub": str(user_id), "typ": "access", "exp": exp}, SECRET, algorithm=ALGO)
+
+
+def make_browser_ticket(user_id: int) -> str:
+    """Short-lived credential for the signed-in user's Google sign-in browser only."""
+    exp = datetime.now(timezone.utc) + timedelta(minutes=20)
+    return jwt.encode(
+        {"sub": str(user_id), "typ": "browser_ticket", "exp": exp},
+        SECRET,
+        algorithm=ALGO,
+    )
+
+
+def browser_ticket_user_id(ticket: str) -> int | None:
+    try:
+        data = jwt.decode(ticket, SECRET, algorithms=[ALGO])
+        if data.get("typ") != "browser_ticket":
+            return None
+        return int(data["sub"])
+    except Exception:
+        return None
 
 
 def get_db():
@@ -46,6 +66,8 @@ def current_user(authorization: str | None = Header(None), db: DB = Depends(get_
         raise HTTPException(401, "Sign in to continue")
     try:
         data = jwt.decode(authorization[7:], SECRET, algorithms=[ALGO])
+        if data.get("typ", "access") != "access":
+            raise ValueError("Wrong token type")
         user = db.get(User, int(data["sub"]))
     except Exception:
         user = None

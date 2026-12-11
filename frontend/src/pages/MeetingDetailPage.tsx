@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../api";
-import { Log, Preview, Stepper } from "../components/LiveView";
+import Avatar from "../components/Avatar";
+import { Stepper } from "../components/LiveView";
 import StatusChip from "../components/StatusChip";
 import { fmtDay, fmtDuration, fmtTime } from "../lib/time";
 import type { Meeting, Report } from "../types";
@@ -13,7 +14,7 @@ const EXIT_MESSAGE: Record<string, string> = {
   not_admitted: "The host didn't let the agent in.",
   lobby_timeout: "Nobody admitted the agent before the wait limit or the scheduled end.",
   prejoin_not_found: "Couldn't find the guest join screen. The meeting may require a Google sign-in, or Meet's layout changed.",
-  error: "Something unexpected went wrong. The activity log has details.",
+  error: "Something unexpected went wrong. Please try again or contact support.",
   missed: "The server was not running at the start time, so the agent never joined.",
   server_restart: "The server restarted while the agent was in the call.",
 };
@@ -52,6 +53,19 @@ function ReportTabs({ meeting }: { meeting: Meeting }) {
             {r.decisions.length > 0 && <><h3>Decisions</h3><ul>{r.decisions.map((d, i) => <li key={i}>{d}</li>)}</ul></>}
             {r.action_items.length > 0 && <><h3>Action items</h3><ul>{r.action_items.map((d, i) => <li key={i}>{d}</li>)}</ul></>}
           </div>
+        ) : r?.summary_status === "pending" || (!r?.summary_status && (r?.transcript.length ?? 0) > 0) ? (
+          <div className="summary-generating" role="status" aria-live="polite">
+            <span className="summary-spinner" aria-hidden="true" />
+            <div>
+              <h2>Creating meeting summary</h2>
+              <p>Reading the transcript and preparing decisions and action items…</p>
+            </div>
+          </div>
+        ) : r?.summary_status === "failed" ? (
+          <Empty
+            title="Summary couldn't be generated"
+            text="The full transcript is still available. You can view it in the Transcript tab."
+          />
         ) : (
           <Empty title="No notes yet" text="A summary, decisions and action items are written from the transcript after the meeting." />
         ))}
@@ -126,7 +140,7 @@ export default function MeetingDetailPage() {
           <h1>{m.title}</h1>
           <p className="lede">
             {fmtDay(m.start_at)}, {fmtTime(m.start_at)} to {fmtTime(m.end_at)} ({fmtDuration(m.duration_minutes)}) with {m.agent_name}.{" "}
-            {m.behavior === "listen_only" ? "Listening only." : "Participating."}
+            {m.behavior === "listen_only" ? "Listen only · muted." : "Speak and listen."}
           </p>
         </div>
         <div className="head-actions">
@@ -153,9 +167,26 @@ export default function MeetingDetailPage() {
         <section className="panel">
           {m.live ? (
             <>
+              <div className="agent-live-status">
+                <Avatar
+                  mode={m.agent_mode === "interviewer" ? "interviewer" : "business"}
+                  state={m.live.agent_state}
+                  size={82}
+                />
+                <div>
+                  <h2>
+                    {m.live.agent_state === "speaking"
+                      ? "Speaking"
+                      : m.live.status !== "in_call"
+                        ? "Joining the meeting"
+                        : m.behavior === "listen_only"
+                          ? "Listening · muted"
+                          : "Listening · ready to speak"}
+                  </h2>
+                  <p className="muted">{m.agent_name} · {m.agent_mode === "interviewer" ? "Interviewer" : "Business Assistant"}</p>
+                </div>
+              </div>
               <Stepper stage={m.live.stage} failed={m.live.status === "failed"} />
-              <Preview meetingId={m.id} live={m.live} />
-              <Log entries={m.live.logs} />
             </>
           ) : (
             <p className="muted">Starting the agent…</p>
@@ -171,12 +202,6 @@ export default function MeetingDetailPage() {
             </p>
           )}
           {m.status !== "missed" && <ReportTabs meeting={m} />}
-          {m.log.length > 0 && (
-            <details className="panel">
-              <summary>Activity log</summary>
-              <Log entries={m.log} />
-            </details>
-          )}
         </>
       )}
 

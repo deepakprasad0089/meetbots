@@ -12,7 +12,7 @@ const GOOGLE_AUTH_LABEL: Record<GoogleMeetAuthStatus["status"], string> = {
   authenticating: "Sign-in in progress",
   connected: "Connected",
   needs_login: "Sign-in needed",
-  busy: "Meeting in progress",
+  busy: "Browser busy",
   error: "Could not connect",
 };
 
@@ -112,8 +112,8 @@ export default function DashboardPage() {
           </div>
           <p>{googleAuth.message}</p>
           <p className="muted">
-            Google sign-in opens a separate browser on the machine running the backend. Complete the password and any MFA
-            prompts there; that account is used for this dashboard user's meetings.
+            Google sign-in opens a private browser view for your account. Complete the password and any MFA prompts there.
+            Only the signed-in owner can view this temporary sign-in session.
           </p>
         </div>
         <button className="primary" onClick={connectGoogle} disabled={googleAuthPending}>
@@ -121,25 +121,34 @@ export default function DashboardPage() {
         </button>
       </section>
 
+      {googleAuth.status === "authenticating" && (
+        <section className="panel browser-login" aria-label="Google sign-in browser">
+          <iframe
+            title="Google sign-in browser"
+            src="/api/google-meet-auth/desktop/vnc.html?autoconnect=true&resize=scale&path=api/google-meet-auth/desktop/websockify"
+          />
+        </section>
+      )}
+
       <div className="cards">
         <button className="card card-new" onClick={() => setCreating(true)}>
           <span className="plus" aria-hidden>+</span>
           <strong>New agent</strong>
-          <span className="muted">Pick an avatar, a name and a role</span>
+          <span className="muted">Choose a type, then add its name, role and instructions</span>
         </button>
 
         {agents?.map((a) => {
           const mine = meetings.filter((m) => m.agent_id === a.id && (m.status === "scheduled" || m.status === "running"));
+          const live = mine.find((m) => m.status === "running");
           return (
             <Link key={a.id} to={`/agents/${a.id}`} className="card">
-              <Avatar value={a.avatar} size={64} />
+              <Avatar mode={a.mode === "interviewer" ? "interviewer" : "business"} size={64} state={live?.live?.agent_state ?? "idle"} />
               <div className="card-body">
                 <strong>{a.name}</strong>
                 <span className="muted">{a.role}</span>
               </div>
               <div className="meta">
                 <span className="tag">{MODE_LABEL[a.mode]}</span>
-                {!a.can_speak && <span className="tag">Listens only</span>}
                 {a.doc_name && <span className="tag">PDF added</span>}
               </div>
               <span className="card-foot">{nextLine(mine)}</span>

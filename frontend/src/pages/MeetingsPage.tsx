@@ -65,7 +65,7 @@ export default function MeetingsPage() {
                   </div>
                   <div className="grow">
                     <strong>{m.title}</strong>
-                    <span className="muted">{m.agent_name} · {m.behavior === "listen_only" ? "Listening only" : "Participating"}</span>
+          <span className="muted">{m.agent_name} · {m.behavior === "listen_only" ? "Listen only · muted" : "Speak & listen"}</span>
                   </div>
                   <StatusChip status={m.status} />
                 </Link>

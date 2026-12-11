@@ -15,7 +15,9 @@ Playwright's sync API runs in a worker thread (one per session).
 from __future__ import annotations
 
 import contextlib
+import asyncio
 import os
+import queue
 import re
 import shutil
 import threading
@@ -23,17 +25,25 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .audio_recorder import PulseAudioRecorder, WindowsAudioRecorder
+from .agent.graph import create_reply, is_invoked, is_invocation_prefix
+from .agent.voice import GeminiTTSSpeaker
+from .transcription.gemini_live import GeminiLiveTranscriber
+from .participant_tracker import ParticipantTracker
+
 from playwright.sync_api import Page, sync_playwright
 
 from .browser import bot_profile_dir, bot_profile_ready, new_guest_profile_dir, open_context
 from .store import Session, _now
+from .participant_tracker import ParticipantTracker
 
 DEBUG_DIR = Path(__file__).resolve().parent.parent / "debug"
-JOIN_MODE = os.environ.get("MR_JOIN_MODE", "auto").lower()  # auto | guest | account
+JOIN_MODE = os.environ["MR_JOIN_MODE"].lower()  # auto | guest | account
 
 RE_JOIN = re.compile(r"^(ask to join|ask to join anyway|join now|join anyway|join the call now)", re.I)
 RE_CONTINUE_GUEST = re.compile(r"^continue as guest", re.I)
 RE_MUTE = re.compile(r"turn off (microphone|camera)", re.I)
+RE_MIC_ON = re.compile(r"turn on microphone", re.I)
 RE_NO_MEDIA = re.compile(r"continue without (microphone|camera)", re.I)
 RE_DISMISS = re.compile(r"^(got it|dismiss)$", re.I)
 RE_LEAVE = re.compile(r"leave call", re.I)
@@ -65,7 +75,13 @@ FAILED_REASONS = RETRYABLE | {
     "profile_busy",
 }
 
-_PROFILE_LOCK = threading.Lock()  # one Chrome may use the bot profile at a time
+_PROFILE_LOCKS: dict[str, threading.Lock] = {}
+_PROFILE_LOCKS_LOCK = threading.Lock()
+
+
+def _profile_lock(profile_dir: str) -> threading.Lock:
+    with _PROFILE_LOCKS_LOCK:
+        return _PROFILE_LOCKS.setdefault(profile_dir, threading.Lock())
 
 
 class JoinError(Exception):
@@ -216,13 +232,22 @@ def _prejoin(page: Page, s: Session, mode: str = "guest") -> None:
 
     s.set_status("joining")
     muted = 0
+    mic_enabled = s.behavior == "active"
+    if mic_enabled:
+        _click_if_present(page, RE_MIC_ON)
     for btn in page.get_by_role("button", name=RE_MUTE).all():
         try:
+            label = (btn.get_attribute("aria-label") or btn.inner_text() or "").lower()
+            if "microphone" in label and mic_enabled:
+                continue
             btn.click(timeout=2000)
             muted += 1
         except Exception:
             pass
-    s.log("Microphone and camera are off" if muted else "No mic/camera controls shown, so none are active")
+    if mic_enabled:
+        s.log("Microphone is enabled for invoked replies; camera is off" if muted else "Microphone is enabled for invoked replies")
+    else:
+        s.log("Microphone and camera are off" if muted else "No mic/camera controls shown, so none are active")
 
     _snapshot(page, s)
     join_btn = page.get_by_role("button", name=RE_JOIN).first
@@ -242,6 +267,8 @@ def _leave(page: Page, s: Session) -> None:
         s.log("Left the call")
 
 
+
+
 def _watch(page: Page, s: Session) -> str:
     lobby_deadline = time.time() + s.lobby_timeout_s
     call_started: float | None = None
@@ -251,58 +278,446 @@ def _watch(page: Page, s: Session) -> str:
     rejoin_clicks = 0
     last_rejoin = 0.0
 
-    while True:
-        t = time.time()
-        in_call = _has_button(page, RE_LEAVE)
+    participant_tracker = ParticipantTracker(
+        page=page,
+        log=s.log,
+        bot_label="Bot",
+        bot_names=[s.display_name],
+    )
+    last_participant_check = 0.0
+    last_speaker_check = 0.0
+    utterance_start: float | None = None
 
-        if s.stop.is_set():
-            if in_call:
-                _leave(page, s)
-            return "left_by_user"
+    transcriber = None
+    recorder = None
+    speaker_service = None
+    reply_queue: queue.Queue[dict | None] = queue.Queue(maxsize=32)
+    reply_busy = threading.Event()
+    reply_shutdown = threading.Event()
+    reply_thread = None
+    pending_wake: tuple[str, str, float] | None = None
+    interview_state = {"active": False, "turn": 0}
+    interview_lock = threading.Lock()
+    speech_timer_lock = threading.Lock()
+    speech_timer: threading.Timer | None = None
+    speech_timer_generation = 0
+    audio_started = False
+    capture_errors = 0
 
-        if t - last_shot > 3:
-            _snapshot(page, s)
-            last_shot = t
+    def speech_finished():
+        nonlocal speech_timer, speech_timer_generation
+        with speech_timer_lock:
+            speech_timer_generation += 1
+            timer = speech_timer
+            speech_timer = None
+            if timer:
+                timer.cancel()
+            was_busy = reply_busy.is_set()
+            reply_busy.clear()
+        if was_busy:
+            s.log("Gemini TTS speech finished")
+        s.agent_state = "listening"
 
-        if call_started is None:
-            if in_call:
-                call_started = t
-                s.set_status("in_call")
-                s.log("Admitted. The agent is in the call")
+    def speech_timed_out(generation: int):
+        nonlocal speech_timer
+        with speech_timer_lock:
+            if generation != speech_timer_generation:
+                return
+            speech_timer = None
+            reply_busy.clear()
+        s.log("Gemini TTS completion timed out; interviewer is ready for the next turn", "warn")
+
+    def arm_speech_timeout(answer: str):
+        nonlocal speech_timer, speech_timer_generation
+        delay = min(45.0, max(12.0, len(answer.split()) * 0.5 + 5.0))
+        with speech_timer_lock:
+            if speech_timer:
+                speech_timer.cancel()
+            speech_timer_generation += 1
+            generation = speech_timer_generation
+            speech_timer = threading.Timer(delay, speech_timed_out, args=(generation,))
+            speech_timer.daemon = True
+            speech_timer.start()
+
+    def cancel_speech_timeout():
+        nonlocal speech_timer, speech_timer_generation
+        with speech_timer_lock:
+            speech_timer_generation += 1
+            if speech_timer:
+                speech_timer.cancel()
+                speech_timer = None
+
+    def on_transcript(event):
+        nonlocal utterance_start, pending_wake
+        event_type = event.get("type")
+        message = event.get("text", "")
+        timestamp = event.get("timestamp")
+
+        # Attribute the text to whoever was speaking while it was said: from the first
+        # interim of this utterance until now (not just "who is on screen right now").
+        now = time.time()
+        if event_type in ("interim", "final") and utterance_start is None:
+            utterance_start = now
+        speaker = (
+            participant_tracker.speaker_for(utterance_start, now)
+            or participant_tracker.current_speaker
+            or "Unknown participant"
+        )
+        if event_type == "final":
+            utterance_start = None
+
+        if event_type == "interim" and message:
+            s.add_transcript(
+                message,
+                speaker=speaker,
+                timestamp=timestamp,
+                is_final=False,
+            )
+        elif event_type == "final" and message:
+            if s.add_transcript(
+                message,
+                speaker=speaker,
+                timestamp=timestamp,
+                is_final=True,
+            ):
+                s.log(f"Transcript: {message}")
+                question = message
+                invoked = is_invoked(question, s.agent_name)
+                if not invoked and is_invocation_prefix(message, s.agent_name):
+                    pending_wake = (speaker, message, now)
+                    return
+                if pending_wake:
+                    wake_speaker, wake_text, wake_time = pending_wake
+                    pending_wake = None
+                    if speaker == wake_speaker and now - wake_time <= 5:
+                        question = f"{wake_text}, {message}"
+                        invoked = is_invoked(question, s.agent_name)
+                if (
+                    speaker in {s.agent_name, "Bot", "Agent"}
+                    or s.behavior != "active"
+                ):
+                    return
+
+                if s.agent_mode == "interviewer":
+                    interview_start = False
+                    greeting = re.match(
+                        r"^\s*(?:hi|hello|hey|good morning|good afternoon|good evening)\b",
+                        message,
+                        re.I,
+                    )
+                    with interview_lock:
+                        if not interview_state["active"] and greeting:
+                            interview_state["active"] = True
+                            interview_state["turn"] = 0
+                            interview_start = True
+                        interview_active = interview_state["active"]
+                        interview_turn = interview_state["turn"]
+                    if interview_active:
+                        if reply_busy.is_set():
+                            s.log("Agent is responding; it will continue after this answer", "warn")
+                            return
+                        item = {
+                            "question": message,
+                            "speaker": speaker,
+                            "interview": True,
+                            "interview_turn": interview_turn,
+                            "interview_start": interview_start,
+                        }
+                        try:
+                            reply_queue.put_nowait(item)
+                            if interview_start:
+                                s.log("Interviewer mode started from the participant greeting")
+                        except queue.Full:
+                            s.log("Interviewer is catching up; this transcript segment was skipped", "warn")
+                    return
+
+                if invoked:
+                    if reply_busy.is_set():
+                        s.log("Agent is responding; wait for its reply before asking another question", "warn")
+                        return
+                    reply_busy.set()
+                    try:
+                        reply_queue.put_nowait({"question": question, "speaker": speaker})
+                        s.log(f"Agent invoked by {speaker}")
+                    except queue.Full:
+                        reply_busy.clear()
+                        s.log("Agent is busy; skipping this utterance", "warn")
+        elif event_type == "assistant" and message:
+            if s.add_transcript(
+                message,
+                speaker=event.get("speaker") or "Agent",
+                timestamp=timestamp,
+                is_final=True,
+            ):
+                s.log(f"Agent: {message}")
+        elif event_type == "status" and message:
+            s.log(message)
+        elif event_type == "error" and message:
+            s.log(f"Gemini error: {message}", "warn")
+        elif event_type == "warning" and message:
+            s.log(message, "warn")
+
+    def on_audio(audio_bytes, error):
+        nonlocal capture_errors
+        if error:
+            capture_errors += 1
+            s.log(f"Audio capture error: {error}", "warn")
+            if transcriber:
+                transcriber.handle_interruption()
+            return
+
+        capture_errors = 0
+        if audio_bytes and transcriber:
+            transcriber.submit_audio(audio_bytes)
+
+    try:
+        while True:
+            t = time.time()
+            in_call = _has_button(page, RE_LEAVE)
+
+            if s.stop.is_set():
+                if in_call:
+                    _leave(page, s)
+                return "left_by_user"
+
+            if t - last_shot > 3:
+                _snapshot(page, s)
+                last_shot = t
+
+            if call_started is None:
+                if in_call:
+                    call_started = t
+                    s.set_status("in_call")
+                    s.agent_state = "listening"
+                    s.log("Admitted. The agent is in the call")
+
+                    participant_tracker.start()
+
+                    if s.behavior == "active":
+                        def speech_error(message: str):
+                            s.log(f"Gemini TTS: {message}", "warn")
+                            speech_finished()
+
+                        def speech_audio(size: int, rate: int):
+                            s.agent_state = "speaking"
+                            s.log(f"Gemini TTS audio played ({size} bytes at {rate} Hz)")
+
+                        speaker_service = GeminiTTSSpeaker(
+                            on_error=speech_error,
+                            on_done=speech_finished,
+                            on_audio=speech_audio,
+                        )
+
+                        def answer_worker():
+                            try:
+                                speaker_service.start()
+                                s.log("Gemini TTS speech output ready")
+                            except Exception as exc:
+                                s.log(f"Gemini TTS startup failed: {exc}", "warn")
+
+                            while not s.stop.is_set() and not reply_shutdown.is_set():
+                                try:
+                                    item = reply_queue.get(timeout=0.5)
+                                except queue.Empty:
+                                    continue
+                                if item is None:
+                                    break
+                                if item.get("interview"):
+                                    # Gemini Live STT can split one answer into several finals.
+                                    # Wait briefly for the utterance to settle, then ask once.
+                                    last_piece = time.monotonic()
+                                    while not reply_shutdown.is_set():
+                                        remaining = 1.0 - (time.monotonic() - last_piece)
+                                        if remaining <= 0:
+                                            break
+                                        try:
+                                            piece = reply_queue.get(timeout=remaining)
+                                        except queue.Empty:
+                                            break
+                                        if piece is None:
+                                            reply_shutdown.set()
+                                            break
+                                        if piece.get("interview") and piece.get("speaker") == item.get("speaker"):
+                                            item["question"] = f"{item['question']} {piece['question']}"
+                                            last_piece = time.monotonic()
+                                    if reply_shutdown.is_set():
+                                        break
+                                    if reply_busy.is_set():
+                                        continue
+                                    reply_busy.set()
+                                context = "\n".join(
+                                    f"{entry['speaker']}: {entry['text']}"
+                                    for entry in s.transcript[-12:]
+                                )
+                                try:
+                                    answer = asyncio.run(create_reply({
+                                        "user_id": s.user_id,
+                                        "agent_id": s.agent_id,
+                                        "has_pdf": s.agent_has_pdf,
+                                        "doc_name": s.agent_doc_name,
+                                        "agent_name": s.agent_name,
+                                        "role": s.agent_role,
+                                        "mode": s.agent_mode,
+                                        "instructions": s.agent_instructions,
+                                        "meeting_instructions": s.meeting_instructions,
+                                        "question": item["question"],
+                                        "transcript": context,
+                                        "interview_active": item.get("interview", False),
+                                        "interview_turn": item.get("interview_turn", 0),
+                                    }))
+                                    if reply_shutdown.is_set():
+                                        reply_busy.clear()
+                                        break
+                                    if not answer:
+                                        reply_busy.clear()
+                                        continue
+                                    if not speaker_service._running:
+                                        speaker_service.start()
+                                    s.add_transcript(answer, speaker=s.agent_name)
+                                    s.log(f"{s.agent_name}: {answer}")
+                                    if item.get("interview"):
+                                        with interview_lock:
+                                            interview_state["turn"] += 1
+                                    arm_speech_timeout(answer)
+                                    if not speaker_service.speak(answer):
+                                        speech_finished()
+                                        s.log("Gemini TTS speech was not queued", "warn")
+                                except Exception as exc:
+                                    reply_busy.clear()
+                                    s.log(f"Agent response failed: {exc}", "warn")
+
+                        reply_thread = threading.Thread(
+                            target=answer_worker,
+                            daemon=True,
+                            name=f"agent-replies-{s.meeting_id}",
+                        )
+                        reply_thread.start()
+
+                    try:
+                        transcriber = GeminiLiveTranscriber(
+                            on_transcript=on_transcript,
+                            meeting_id=s.meeting_id if s.meeting_id is not None else s.id,
+                            sample_rate=16000,
+                        )
+                        transcriber.start()
+
+                        recorder_type = WindowsAudioRecorder if os.name == "nt" else PulseAudioRecorder
+                        recorder = recorder_type(
+                            on_audio=on_audio,
+                            sample_rate=16000,
+                            chunk_duration=0.2,
+                            log=s.log,
+                        )
+                        recorder.start()
+
+                        audio_started = True
+                        s.log("Live audio transcription started")
+
+                    except Exception as exc:
+                        if recorder:
+                            with contextlib.suppress(Exception):
+                                recorder.stop()
+                            recorder = None
+                        if transcriber:
+                            with contextlib.suppress(Exception):
+                                transcriber.stop()
+                            transcriber = None
+                        s.log(
+                            f"Could not start audio transcription: {exc}",
+                            "warn"
+                        )
+
+                else:
+                    body = _body(page)
+
+                    if RE_HOST_DENIED.search(body) or RE_REMOVED.search(body):
+                        return "not_admitted"
+
+                    if RE_NO_RESPONSE.search(body):
+                        return "lobby_timeout"
+
+                    if RE_BLOCKED.search(body):
+                        return "blocked_by_google"
+
+                    if _on_google_sign_in(page, body):
+                        return "login_required"
+
+                    if not lobby_logged and RE_LOBBY.search(body):
+                        s.log("Waiting room: the host has to let the agent in")
+                        lobby_logged = True
+
+                    if (
+                        rejoin_clicks < 3
+                        and t - last_rejoin > 3
+                        and _click_if_present(page, RE_JOIN)
+                    ):
+                        rejoin_clicks += 1
+                        last_rejoin = t
+                        s.log("Confirmed a pre-join notice")
+
+                    if t > lobby_deadline or (s.deadline and t > s.deadline):
+                        s.log(
+                            f"Nobody admitted the agent within "
+                            f"{s.lobby_timeout_s // 60} min",
+                            "warn"
+                        )
+                        return "lobby_timeout"
+
             else:
-                body = _body(page)
-                if RE_HOST_DENIED.search(body) or RE_REMOVED.search(body):
-                    return "not_admitted"
-                if RE_NO_RESPONSE.search(body):
-                    return "lobby_timeout"
-                if RE_BLOCKED.search(body):
-                    return "blocked_by_google"
-                if _on_google_sign_in(page, body):
-                    return "login_required"
-                if not lobby_logged and RE_LOBBY.search(body):
-                    s.log("Waiting room: the host has to let the agent in")
-                    lobby_logged = True
-                # "This meeting is being recorded" style dialogs show a second join button.
-                if rejoin_clicks < 3 and t - last_rejoin > 3 and _click_if_present(page, RE_JOIN):
-                    rejoin_clicks += 1
-                    last_rejoin = t
-                    s.log("Confirmed a pre-join notice")
-                if t > lobby_deadline or (s.deadline and t > s.deadline):
-                    s.log(f"Nobody admitted the agent within {s.lobby_timeout_s // 60} min", "warn")
-                    return "lobby_timeout"
-        else:
-            if in_call:
-                missing = 0
-            else:
-                missing += 1
-                if missing >= 3 or RE_ENDED.search(_body(page)):
-                    return "call_ended"
-            if t - call_started > s.max_duration_s or (s.deadline and t > s.deadline):
-                s.log("Maximum duration reached, leaving", "warn")
-                _leave(page, s)
-                return "max_duration"
+                if in_call:
+                    missing = 0
+                else:
+                    missing += 1
+                    if missing >= 3 or RE_ENDED.search(_body(page)):
+                        return "call_ended"
 
-        time.sleep(1)
+                if t - last_speaker_check >= 0.4:
+                    participant_tracker.poll_active_speaker()
+                    last_speaker_check = t
+
+                if t - last_participant_check >= 3:
+                    participant_tracker.poll()
+                    last_participant_check = t
+
+                if (
+                    t - call_started > s.max_duration_s
+                    or (s.deadline and t > s.deadline)
+                ):
+                    s.log("Maximum duration reached, leaving", "warn")
+                    _leave(page, s)
+                    return "max_duration"
+
+            time.sleep(0.4 if call_started is not None else 1)
+
+    finally:
+        s.log("Stopping meeting audio components")
+
+        if recorder:
+            with contextlib.suppress(Exception):
+                recorder.stop()
+
+        if transcriber:
+            with contextlib.suppress(Exception):
+                transcriber.stop()
+
+        reply_shutdown.set()
+        cancel_speech_timeout()
+        reply_busy.clear()
+        if reply_thread and reply_thread.is_alive():
+            with contextlib.suppress(queue.Full):
+                reply_queue.put_nowait(None)
+            reply_thread.join(timeout=2)
+        if speaker_service:
+            with contextlib.suppress(Exception):
+                speaker_service.stop()
+
+        with contextlib.suppress(Exception):
+            participant_tracker.stop()
+
+        if audio_started:
+            s.log("Live audio transcription stopped")
+
+
 
 
 # --------------------------------------------------------------------------- attempts
@@ -323,11 +738,13 @@ def _capture(page: Page | None, s: Session, reason: str) -> None:
 def _attempt(s: Session, mode: str) -> str:
     """One full browser lifecycle. Returns an exit reason."""
     if mode == "account":
-        if not _PROFILE_LOCK.acquire(timeout=60):
+        profile_dir = s.profile_dir or str(bot_profile_dir())
+        lock = _profile_lock(profile_dir)
+        if not lock.acquire(timeout=60):
             s.log("The bot Google profile is busy with another meeting", "error")
             return "profile_busy"
-        profile_dir, temp = str(bot_profile_dir()), False
-        bot_profile_dir().mkdir(parents=True, exist_ok=True)
+        temp = False
+        Path(profile_dir).mkdir(parents=True, exist_ok=True)
     else:
         profile_dir, temp = new_guest_profile_dir(), True
 
@@ -368,7 +785,7 @@ def _attempt(s: Session, mode: str) -> str:
             reason = "browser_start_failed" if ctx is None else "error"
     finally:
         if mode == "account":
-            _PROFILE_LOCK.release()
+            lock.release()
         if temp:
             shutil.rmtree(profile_dir, ignore_errors=True)
     return reason
@@ -386,7 +803,13 @@ def _plan(mode: str, have_profile: bool) -> list[str]:
 def run_session(s: Session) -> None:
     """Thread target. Always ends with the session finished and browsers closed."""
     s.started_at = _now()
-    plan = _plan(JOIN_MODE, bot_profile_ready())
+    profile_ready = bot_profile_ready()
+    if s.profile_dir:
+        profile_ready = (
+            (Path(s.profile_dir) / "Default").is_dir()
+            or (Path(s.profile_dir) / "Local State").is_file()
+        )
+    plan = _plan(JOIN_MODE, profile_ready)
     s.log(f"Join mode: {JOIN_MODE} ({len(plan)} attempts max)")
     reason = "error"
     i = 0
@@ -406,7 +829,7 @@ def run_session(s: Session) -> None:
         if reason == "login_required":  # only a signed-in profile can fix this
             nxt = next((j for j in range(i + 1, len(plan)) if plan[j] == "account"), None)
             if nxt is None:
-                if mode != "account" and not bot_profile_ready():
+                if mode != "account" and not profile_ready:
                     s.log("Meeting needs a Google account. Run `python -m app.bot_login` once to enable it", "warn")
                 break
             i = nxt

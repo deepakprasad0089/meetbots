@@ -1,5 +1,6 @@
-export type AccountType = "person" | "organisation";
-export type AgentMode = "interviewer" | "business" | "general";
+export type AgentMode = "interviewer" | "business" | "general"; // general is legacy and disabled
+export type AgentAvatarMode = "interviewer" | "business";
+export type AgentVisualState = "idle" | "listening" | "speaking";
 export type Behavior = "active" | "listen_only";
 export type MeetingStatus = "scheduled" | "running" | "completed" | "failed" | "missed" | "cancelled";
 export type LiveStatus = "queued" | "launching" | "joining" | "lobby" | "in_call" | "ended" | "failed";
@@ -14,8 +15,7 @@ export interface User {
   id: number;
   name: string;
   email: string;
-  account_type: AccountType;
-  org_name: string | null;
+  account_type: "person";
 }
 
 export interface Agent {
@@ -23,23 +23,18 @@ export interface Agent {
   name: string;
   mode: AgentMode;
   role: string;
-  avatar: string;
   instructions: string;
-  can_speak: boolean;
-  disclosure: string;
   doc_name: string | null;
   doc_chars: number;
+  doc_indexed: boolean;
   created_at: string;
 }
 
 export interface AgentInput {
   name: string;
-  mode: AgentMode;
+  mode: Exclude<AgentMode, "general">;
   role: string;
-  avatar: string;
   instructions: string;
-  can_speak: boolean;
-  disclosure: string;
 }
 
 export interface LogEntry {
@@ -48,13 +43,25 @@ export interface LogEntry {
   level: "info" | "warn" | "error";
 }
 
+export interface TranscriptEntry {
+  meeting_id?: number | string | null;
+  t: string;
+  speaker: string;
+  text: string;
+  is_final?: boolean;
+}
+
 export interface LiveSession {
   id: string;
+  meeting_id?: number | null;
   status: LiveStatus;
   stage: number;
   exit_reason: string | null;
   logs: LogEntry[];
+  transcript?: TranscriptEntry[];
+  interim_transcript?: TranscriptEntry | null;
   has_screenshot: boolean;
+  agent_state: AgentVisualState;
 }
 
 export interface Report {
@@ -63,6 +70,8 @@ export interface Report {
   decisions: string[];
   action_items: string[];
   feedback: { overall: string; strengths: string[]; concerns: string[]; recommendation: string | null } | null;
+  summary_status?: "pending" | "ready" | "failed" | "empty";
+  summary_error?: string;
 }
 
 export interface Meeting {
@@ -95,6 +104,6 @@ export interface MeetingInput {
 
 export const MODE_LABEL: Record<AgentMode, string> = {
   interviewer: "Interviewer",
-  business: "Business representative",
-  general: "Expert",
+  business: "Business Assistant",
+  general: "Expert · Coming soon",
 };

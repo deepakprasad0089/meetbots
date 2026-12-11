@@ -6,14 +6,14 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   return (
     <div className="shell">
       <nav className="rail" aria-label="Main">
-        <span className="wordmark">Meeting Representative</span>
+        <span className="wordmark">MeetBots</span>
         <ul>
           <li><NavLink to="/" end>Agents</NavLink></li>
           <li><NavLink to="/meetings">All meetings</NavLink></li>
         </ul>
         <div className="who">
           <strong>{user?.name}</strong>
-          <span>{user?.account_type === "organisation" ? user.org_name : user?.email}</span>
+          <span>{user?.email}</span>
           <button className="link" onClick={signOut}>Sign out</button>
         </div>
       </nav>

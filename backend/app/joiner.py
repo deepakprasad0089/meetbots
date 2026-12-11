@@ -38,7 +38,7 @@ from .store import Session, _now
 from .participant_tracker import ParticipantTracker
 
 DEBUG_DIR = Path(__file__).resolve().parent.parent / "debug"
-JOIN_MODE = os.environ.get("MR_JOIN_MODE", "auto").lower()  # auto | guest | account
+JOIN_MODE = os.environ["MR_JOIN_MODE"].lower()  # auto | guest | account
 
 RE_JOIN = re.compile(r"^(ask to join|ask to join anyway|join now|join anyway|join the call now)", re.I)
 RE_CONTINUE_GUEST = re.compile(r"^continue as guest", re.I)
@@ -232,7 +232,7 @@ def _prejoin(page: Page, s: Session, mode: str = "guest") -> None:
 
     s.set_status("joining")
     muted = 0
-    mic_enabled = s.can_speak and s.behavior == "active"
+    mic_enabled = s.behavior == "active"
     if mic_enabled:
         _click_if_present(page, RE_MIC_ON)
     for btn in page.get_by_role("button", name=RE_MUTE).all():
@@ -316,6 +316,7 @@ def _watch(page: Page, s: Session) -> str:
             reply_busy.clear()
         if was_busy:
             s.log("Gemini TTS speech finished")
+        s.agent_state = "listening"
 
     def speech_timed_out(generation: int):
         nonlocal speech_timer
@@ -393,7 +394,6 @@ def _watch(page: Page, s: Session) -> str:
                         invoked = is_invoked(question, s.agent_name)
                 if (
                     speaker in {s.agent_name, "Bot", "Agent"}
-                    or not s.can_speak
                     or s.behavior != "active"
                 ):
                     return
@@ -488,21 +488,24 @@ def _watch(page: Page, s: Session) -> str:
                 if in_call:
                     call_started = t
                     s.set_status("in_call")
+                    s.agent_state = "listening"
                     s.log("Admitted. The agent is in the call")
 
                     participant_tracker.start()
 
-                    if s.can_speak and s.behavior == "active":
+                    if s.behavior == "active":
                         def speech_error(message: str):
                             s.log(f"Gemini TTS: {message}", "warn")
                             speech_finished()
 
+                        def speech_audio(size: int, rate: int):
+                            s.agent_state = "speaking"
+                            s.log(f"Gemini TTS audio played ({size} bytes at {rate} Hz)")
+
                         speaker_service = GeminiTTSSpeaker(
                             on_error=speech_error,
                             on_done=speech_finished,
-                            on_audio=lambda size, rate: s.log(
-                                f"Gemini TTS audio played ({size} bytes at {rate} Hz)"
-                            ),
+                            on_audio=speech_audio,
                         )
 
                         def answer_worker():
@@ -550,6 +553,8 @@ def _watch(page: Page, s: Session) -> str:
                                     answer = asyncio.run(create_reply({
                                         "user_id": s.user_id,
                                         "agent_id": s.agent_id,
+                                        "has_pdf": s.agent_has_pdf,
+                                        "doc_name": s.agent_doc_name,
                                         "agent_name": s.agent_name,
                                         "role": s.agent_role,
                                         "mode": s.agent_mode,

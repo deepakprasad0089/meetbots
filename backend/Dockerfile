@@ -21,8 +21,6 @@ COPY app ./app
 
 ENV PYTHONUNBUFFERED=1 \
     MR_BOT_PROFILES_DIR=/data/google-profiles \
-    MR_BROWSER_CHANNEL=chrome \
-    MR_HEADLESS=0 \
     DISPLAY=:99
 
 COPY docker-entrypoint.sh /usr/local/bin/backend-entrypoint.sh

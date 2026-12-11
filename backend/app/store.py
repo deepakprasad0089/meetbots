@@ -27,13 +27,15 @@ class Session:
     meeting_id: int | None = None
     user_id: int | None = None
     agent_id: int | None = None
+    agent_has_pdf: bool = False
+    agent_doc_name: str = ""
     agent_name: str = "Agent"
     agent_role: str = ""
-    agent_mode: str = "general"
+    agent_mode: str = "interviewer"
     agent_instructions: str = ""
     meeting_instructions: str = ""
-    can_speak: bool = False
     behavior: str = "listen_only"
+    agent_state: str = "idle"
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     status: str = "queued"
     stage: int = 0
@@ -144,6 +146,8 @@ class Session:
         return {
             "id": self.id,
             "meeting_id": self.meeting_id,
+            "agent_has_pdf": self.agent_has_pdf,
+            "agent_doc_name": self.agent_doc_name,
             "meeting_url": self.meeting_url,
             "display_name": self.display_name,
             "status": self.status,
@@ -157,6 +161,7 @@ class Session:
             "interim_transcript": interim,
             "attempt": self.attempt,
             "join_mode": self.join_mode,
+            "agent_state": self.agent_state,
             "has_screenshot": self.screenshot is not None,
         }
 

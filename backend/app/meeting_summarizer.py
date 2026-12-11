@@ -9,7 +9,6 @@ from google import genai
 from google.genai import types
 
 
-DEFAULT_SUMMARY_MODEL = "gemini-3.5-flash-lite"
 MAX_TRANSCRIPT_CHARS = 60_000
 
 JSON_SCHEMA = {
@@ -70,7 +69,7 @@ def summarize_transcript(
     )
 
     response = client.models.generate_content(
-        model=model or os.environ.get("MEETING_SUMMARY_MODEL") or DEFAULT_SUMMARY_MODEL,
+        model=model or os.environ["MEETING_SUMMARY_MODEL"],
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",

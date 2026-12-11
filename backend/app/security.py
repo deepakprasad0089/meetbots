@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session as DB
 
 from .db import SessionLocal, User
 
-SECRET = os.environ.get("MR_SECRET", "dev-secret-change-me-use-a-long-random-value-in-production")
+SECRET = os.environ["MR_SECRET"]
 ALGO = "HS256"
 
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../api";
+import Avatar from "../components/Avatar";
 import { Log, Preview, Stepper } from "../components/LiveView";
 import StatusChip from "../components/StatusChip";
 import { fmtDay, fmtDuration, fmtTime } from "../lib/time";
@@ -139,7 +140,7 @@ export default function MeetingDetailPage() {
           <h1>{m.title}</h1>
           <p className="lede">
             {fmtDay(m.start_at)}, {fmtTime(m.start_at)} to {fmtTime(m.end_at)} ({fmtDuration(m.duration_minutes)}) with {m.agent_name}.{" "}
-            {m.behavior === "listen_only" ? "Listening only." : "Participating."}
+            {m.behavior === "listen_only" ? "Listen only · muted." : "Speak and listen."}
           </p>
         </div>
         <div className="head-actions">
@@ -166,6 +167,25 @@ export default function MeetingDetailPage() {
         <section className="panel">
           {m.live ? (
             <>
+              <div className="agent-live-status">
+                <Avatar
+                  mode={m.agent_mode === "interviewer" ? "interviewer" : "business"}
+                  state={m.live.agent_state}
+                  size={82}
+                />
+                <div>
+                  <h2>
+                    {m.live.agent_state === "speaking"
+                      ? "Speaking"
+                      : m.live.status !== "in_call"
+                        ? "Joining the meeting"
+                        : m.behavior === "listen_only"
+                          ? "Listening · muted"
+                          : "Listening · ready to speak"}
+                  </h2>
+                  <p className="muted">{m.agent_name} · {m.agent_mode === "interviewer" ? "Interviewer" : "Business Assistant"}</p>
+                </div>
+              </div>
               <Stepper stage={m.live.stage} failed={m.live.status === "failed"} />
               <Preview meetingId={m.id} live={m.live} />
               {(Boolean(m.live.transcript?.length) || m.live.interim_transcript) && (

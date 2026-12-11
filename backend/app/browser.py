@@ -141,7 +141,7 @@ def open_context(playwright: Playwright, user_data_dir: str, headless: bool, log
         ctx = playwright.chromium.launch_persistent_context(executable_path=exe, **kwargs)
         log(f"Started browser from MR_BROWSER_EXECUTABLE")
         return ctx
-    channel = os.environ.get("MR_BROWSER_CHANNEL", "chrome").strip()
+    channel = os.environ["MR_BROWSER_CHANNEL"].strip()
     if channel and channel != "chromium":
         try:
             ctx = playwright.chromium.launch_persistent_context(channel=channel, **kwargs)

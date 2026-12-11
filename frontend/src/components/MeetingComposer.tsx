@@ -41,7 +41,6 @@ export default function MeetingComposer({ agent, existing, onDone, onCancel }: P
   const [rows, setRows] = useState<Row[]>(() => [newRow(nextSlot())]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ index?: number; message: string } | null>(null);
-  const listenOnly = !agent.can_speak;
 
   const issues = useMemo(
     () =>
@@ -60,7 +59,8 @@ export default function MeetingComposer({ agent, existing, onDone, onCancel }: P
   );
 
   const urlBad = rows.map((r) => r.url.trim() !== "" && !MEET_RE.test(r.url.trim()));
-  const ready = rows.every((r, i) => MEET_RE.test(r.url.trim()) && !issues[i] && r.duration >= 5 && r.duration <= 240);
+  const needsBusinessPdf = agent.mode === "business" && !agent.doc_name;
+  const ready = !needsBusinessPdf && rows.every((r, i) => MEET_RE.test(r.url.trim()) && !issues[i] && r.duration >= 5 && r.duration <= 240);
 
   const patch = (key: number, p: Partial<Row>) => {
     setError(null);
@@ -83,7 +83,7 @@ export default function MeetingComposer({ agent, existing, onDone, onCancel }: P
         rows.map((r) => ({
           title: r.title.trim(), meeting_url: r.url.trim(), start_at: new Date(span(r).start).toISOString(),
           duration_minutes: r.duration, specific_instructions: r.instructions,
-          behavior: listenOnly ? "listen_only" : r.behavior,
+          behavior: r.behavior,
         })),
       );
       onDone();
@@ -99,7 +99,7 @@ export default function MeetingComposer({ agent, existing, onDone, onCancel }: P
       {rows.map((r, i) => {
         const s = span(r);
         const serverMsg = error?.index === i ? error.message : null;
-        const behavior = listenOnly ? "listen_only" : r.behavior;
+        const behavior = r.behavior;
         return (
           <fieldset key={r.key} className="meeting-row">
             <legend>Meeting {i + 1}</legend>
@@ -136,14 +136,14 @@ export default function MeetingComposer({ agent, existing, onDone, onCancel }: P
             </div>
 
             <div className="row-foot">
-              <fieldset className="seg small" aria-label="What the agent does">
+              <fieldset className="seg small" aria-label="Meeting participation mode">
                 <label className={behavior === "active" ? "on" : ""}>
-                  <input type="radio" disabled={listenOnly} checked={behavior === "active"} onChange={() => patch(r.key, { behavior: "active" })} />
-                  Participate
+                  <input type="radio" checked={behavior === "active"} onChange={() => patch(r.key, { behavior: "active" })} />
+                  Speak & listen
                 </label>
                 <label className={behavior === "listen_only" ? "on" : ""}>
                   <input type="radio" checked={behavior === "listen_only"} onChange={() => patch(r.key, { behavior: "listen_only" })} />
-                  Listen only
+                  Listen only · muted
                 </label>
               </fieldset>
               {!Number.isNaN(s.start) && <span className="muted">Ends at {fmtTime(new Date(s.end).toISOString())}</span>}
@@ -165,10 +165,12 @@ export default function MeetingComposer({ agent, existing, onDone, onCancel }: P
         );
       })}
 
+      <p className="muted">Listen keeps the agent’s Meet microphone muted. Speak &amp; listen lets it hear the meeting and reply aloud.</p>
+
       <button type="button" className="add" onClick={addRow} disabled={rows.length >= 20}>
         <span aria-hidden>+</span> Add another meeting link
       </button>
-      {listenOnly && <p className="muted">This agent is set to listen only, so every meeting is listen only.</p>}
+      {needsBusinessPdf && <p className="form-error">Add this Business Assistant’s PDF before scheduling its meeting.</p>}
 
       {error && error.index === undefined && <p className="form-error" role="alert">{error.message}</p>}
       <div className="actions">

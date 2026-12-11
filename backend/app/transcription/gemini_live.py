@@ -224,6 +224,7 @@ class GeminiLiveTranscriber:
         return GeminiSTTService(
             api_key=self.api_key,
             sample_rate=self.sample_rate,
+            settings=GeminiSTTService.Settings(model=os.environ["MR_STT_MODEL"]),
         )
 
     async def _audio_feeder(self) -> None:

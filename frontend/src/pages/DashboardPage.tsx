@@ -134,21 +134,21 @@ export default function DashboardPage() {
         <button className="card card-new" onClick={() => setCreating(true)}>
           <span className="plus" aria-hidden>+</span>
           <strong>New agent</strong>
-          <span className="muted">Pick an avatar, a name and a role</span>
+          <span className="muted">Choose a type, then add its name, role and instructions</span>
         </button>
 
         {agents?.map((a) => {
           const mine = meetings.filter((m) => m.agent_id === a.id && (m.status === "scheduled" || m.status === "running"));
+          const live = mine.find((m) => m.status === "running");
           return (
             <Link key={a.id} to={`/agents/${a.id}`} className="card">
-              <Avatar value={a.avatar} size={64} />
+              <Avatar mode={a.mode === "interviewer" ? "interviewer" : "business"} size={64} state={live?.live?.agent_state ?? "idle"} />
               <div className="card-body">
                 <strong>{a.name}</strong>
                 <span className="muted">{a.role}</span>
               </div>
               <div className="meta">
                 <span className="tag">{MODE_LABEL[a.mode]}</span>
-                {!a.can_speak && <span className="tag">Listens only</span>}
                 {a.doc_name && <span className="tag">PDF added</span>}
               </div>
               <span className="card-foot">{nextLine(mine)}</span>

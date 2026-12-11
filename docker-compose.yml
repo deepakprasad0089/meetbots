@@ -3,16 +3,24 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    env_file:
-      - ./backend/.env
     environment:
       MR_SECRET: ${MR_SECRET:?Set MR_SECRET in the .env file}
-      MR_COOKIE_SECURE: ${MR_COOKIE_SECURE:-1}
+      MR_COOKIE_SECURE: ${MR_COOKIE_SECURE}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
+      MR_AGENT_MODEL: ${MR_AGENT_MODEL}
+      MR_WEB_MODEL: ${MR_WEB_MODEL}
+      MR_EMBEDDING_MODEL: ${MR_EMBEDDING_MODEL}
+      MR_RAG_MIN_SCORE: ${MR_RAG_MIN_SCORE}
+      MR_STT_MODEL: ${MR_STT_MODEL}
+      MR_TTS_MODEL: ${MR_TTS_MODEL}
+      MR_TTS_VOICE: ${MR_TTS_VOICE}
+      MEETING_SUMMARY_MODEL: ${MEETING_SUMMARY_MODEL}
       MR_BOT_PROFILES_DIR: /data/google-profiles
-      MR_BROWSER_CHANNEL: chrome
-      MR_HEADLESS: "0"
+      MR_BROWSER_CHANNEL: ${MR_BROWSER_CHANNEL}
+      MR_BROWSER_EXECUTABLE: ${MR_BROWSER_EXECUTABLE}
+      MR_HEADLESS: ${MR_HEADLESS}
       MR_DATABASE_URL: sqlite:////app/backend/data/data.db
-      MR_JOIN_MODE: ${MR_JOIN_MODE:-guest}
+      MR_JOIN_MODE: ${MR_JOIN_MODE}
       MCP_SERVER_URL: http://mcp:8001/mcp
       PULSE_SERVER: unix:/tmp/pulse/native
     volumes:
@@ -44,7 +52,7 @@ services:
     depends_on:
       - backend
     ports:
-      - "${FRONTEND_PORT:-5173}:80"
+      - "${FRONTEND_PORT}:80"
     networks:
       - app
 

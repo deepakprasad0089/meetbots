@@ -84,8 +84,8 @@ class GeminiTTSSpeaker:
         return GeminiTTSService(
             api_key=os.environ["GOOGLE_API_KEY"],
             settings=GeminiTTSService.Settings(
-                model=os.environ.get("MR_TTS_MODEL", "gemini-3.8-flash-lite-tts"),
-                voice=os.environ.get("MR_TTS_VOICE", "Kore"),
+                model=os.environ["MR_TTS_MODEL"],
+                voice=os.environ["MR_TTS_VOICE"],
             ),
             use_genai=True,
         )

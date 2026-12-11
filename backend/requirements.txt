@@ -11,4 +11,5 @@ pipecat-ai[google]>=1.18.0
 numpy>=1.26.4
 langgraph>=0.3,<2
 mcp>=1.9,<2
+google-genai>=1.30
 soundcard>=0.4.6; sys_platform == "win32"

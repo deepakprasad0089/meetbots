@@ -14,7 +14,7 @@ from .joiner import FAILED_REASONS, run_session
 from .meeting_summarizer import summarize_transcript
 from .store import Session, store
 
-HEADLESS = os.environ.get("MR_HEADLESS", "0") == "1"
+HEADLESS = os.environ["MR_HEADLESS"] == "1"
 _stop = threading.Event()
 
 
@@ -97,12 +97,13 @@ def _start(m: Meeting, agent: Agent, remaining_s: int) -> None:
         meeting_id=m.id,
         user_id=m.user_id,
         agent_id=agent.id,
+        agent_has_pdf=bool(agent.doc_text),
+        agent_doc_name=agent.doc_name or "",
         agent_name=agent.name,
         agent_role=agent.role,
         agent_mode=agent.mode,
         agent_instructions=agent.instructions,
         meeting_instructions=m.specific_instructions,
-        can_speak=agent.can_speak,
         behavior=m.behavior,
         deadline=time.time() + remaining_s,
     )

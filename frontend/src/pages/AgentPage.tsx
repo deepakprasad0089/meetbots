@@ -70,13 +70,16 @@ export default function AgentPage() {
     <>
       <Link className="back" to="/">All agents</Link>
       <header className="agent-head">
-        <Avatar value={agent.avatar} size={88} />
+        <Avatar
+          mode={agent.mode === "interviewer" ? "interviewer" : "business"}
+          size={88}
+          state={mine.find((m) => m.status === "running")?.live?.agent_state ?? "idle"}
+        />
         <div className="agent-id">
           <h1>{agent.name}</h1>
           <p className="muted">{agent.role}</p>
           <div className="meta">
             <span className="tag">{MODE_LABEL[agent.mode]}</span>
-            <span className="tag">{agent.can_speak ? "Can speak" : "Listens only"}</span>
           </div>
         </div>
         <button className="ghost" onClick={() => setEditing(true)}>Edit agent</button>
@@ -92,7 +95,11 @@ export default function AgentPage() {
             <>
               <div>
                 <strong>{agent.doc_name}</strong>
-                <span className="muted"> · {agent.doc_chars.toLocaleString()} characters read</span>
+                <span className="muted">
+                  {agent.doc_indexed
+                    ? ` · ${agent.doc_chars.toLocaleString()} characters indexed for RAG`
+                    : " · Replace this older PDF to build its semantic RAG index."}
+                </span>
               </div>
               <div className="doc-actions">
                 <button className="link" onClick={() => fileRef.current?.click()} disabled={uploading}>Replace</button>
@@ -103,7 +110,7 @@ export default function AgentPage() {
             <>
               <span className="muted">{info.docHelp}</span>
               <button className="ghost" onClick={() => fileRef.current?.click()} disabled={uploading}>
-                {uploading ? "Reading PDF…" : "Add PDF"}
+                {uploading ? "Indexing PDF…" : "Add PDF"}
               </button>
             </>
           )}
@@ -114,10 +121,12 @@ export default function AgentPage() {
       <section className="block">
         <div className="section-head">
           <h2>Meetings</h2>
-          {!adding && <button className="primary" onClick={() => setAdding(true)}>Add meeting links</button>}
+          {!adding && agent.mode !== "general" && <button className="primary" onClick={() => setAdding(true)}>Add meeting links</button>}
         </div>
 
-        {adding && (
+        {agent.mode === "general" && <p className="muted">Expert mode is coming soon. This saved agent cannot join meetings yet.</p>}
+
+        {adding && agent.mode !== "general" && (
           <MeetingComposer
             agent={agent}
             existing={allActive}
@@ -163,7 +172,7 @@ function MeetingRow({ m }: { m: Meeting }) {
         </div>
         <div className="grow">
           <strong>{m.title}</strong>
-          <span className="muted">{m.behavior === "listen_only" ? "Listening only" : "Participating"}</span>
+          <span className="muted">{m.behavior === "listen_only" ? "Listen only · muted" : "Speak & listen"}</span>
         </div>
         <StatusChip status={m.status} />
       </Link>

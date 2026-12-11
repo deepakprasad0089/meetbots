@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 database_url = os.environ.get("MR_DATABASE_URL", "sqlite:///./data.db")
@@ -36,14 +36,27 @@ class Agent(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     name: Mapped[str] = mapped_column(String(80))
-    mode: Mapped[str] = mapped_column(String(20))  # interviewer | business | general
+    mode: Mapped[str] = mapped_column(String(20))  # interviewer | business; general is legacy
     role: Mapped[str] = mapped_column(String(200))
-    avatar: Mapped[str] = mapped_column(Text, default="preset:0")  # "preset:<n>" or a small image data URL
+    # Kept internally for old SQLite databases; these settings are no longer exposed or used.
+    avatar: Mapped[str] = mapped_column(Text, default="preset:0")
     instructions: Mapped[str] = mapped_column(Text, default="")
     can_speak: Mapped[bool] = mapped_column(Boolean, default=True)
     disclosure: Mapped[str] = mapped_column(Text, default="")
     doc_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     doc_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class PdfChunk(Base):
+    __tablename__ = "agent_pdf_chunks"
+    __table_args__ = (Index("ix_agent_pdf_chunks_owner_agent", "user_id", "agent_id"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id"), index=True)
+    page: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    embedding: Mapped[list] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -69,7 +82,7 @@ class Meeting(Base):
 
 def init_db() -> None:
     Base.metadata.create_all(engine)
-    with engine.begin() as conn:  # tiny migration for databases created before avatars existed
-        cols = [r[1] for r in conn.exec_driver_sql("PRAGMA table_info(agents)")]
+    with engine.begin() as conn:  # preserve older databases created before avatar support
+        cols = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(agents)")]
         if "avatar" not in cols:
             conn.exec_driver_sql("ALTER TABLE agents ADD COLUMN avatar TEXT DEFAULT 'preset:0'")

@@ -19,11 +19,13 @@ from pypdf import PdfReader
 from sqlalchemy.orm import Session as DB
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
 
 from . import scheduler
 from .browser import bot_profile_dir, bot_profile_ready, set_profile_auth_in_progress
-from .db import Agent, Meeting, User, init_db, utcnow
+from .db import Agent, Meeting, PdfChunk, User, init_db, utcnow
+from .agent.retrieval import index_pdf
+from sqlalchemy import delete
 from .security import browser_ticket_user_id, current_user, get_db, hash_password, make_browser_ticket, make_token, verify_password
 from .store import store
 
@@ -31,7 +33,7 @@ from .store import store
 MEET_URL = re.compile(r"^https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}(\?.*)?$")
 MAX_PDF_BYTES = 10 * 1024 * 1024
 MAX_DOC_CHARS = 60_000
-Mode = Literal["interviewer", "business", "general"]
+Mode = Literal["interviewer", "business"]
 
 
 @asynccontextmanager
@@ -280,7 +282,7 @@ def _set_browser_ticket(response: Response, user_id: int) -> None:
         value=make_browser_ticket(user_id),
         max_age=20 * 60,
         httponly=True,
-        secure=os.environ.get("MR_COOKIE_SECURE", "1") == "1",
+        secure=os.environ["MR_COOKIE_SECURE"] == "1",
         samesite="strict",
         path="/api/google-meet-auth/desktop",
     )
@@ -326,7 +328,7 @@ def logout(response: Response, request: Request):
     response.delete_cookie(
         key="mr_browser_ticket",
         path="/api/google-meet-auth/desktop",
-        secure=os.environ.get("MR_COOKIE_SECURE", "1") == "1",
+        secure=os.environ["MR_COOKIE_SECURE"] == "1",
         httponly=True,
         samesite="strict",
     )
@@ -338,24 +340,17 @@ class AgentIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     mode: Mode
     role: str = Field(min_length=1, max_length=200)
-    avatar: str = Field("preset:0", max_length=150_000)
     instructions: str = Field("", max_length=8000)
-    can_speak: bool = True
-    disclosure: str = Field("", max_length=500)
-
-    @field_validator("avatar")
-    @classmethod
-    def check_avatar(cls, v: str) -> str:
-        if re.fullmatch(r"preset:\d{1,2}", v) or re.fullmatch(r"data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+", v):
-            return v
-        raise ValueError("Pick one of the avatars or upload a JPEG, PNG or WebP image")
 
 
-def agent_out(a: Agent) -> dict:
+def agent_out(a: Agent, db: DB) -> dict:
     return {
-        "id": a.id, "name": a.name, "mode": a.mode, "role": a.role, "avatar": a.avatar or "preset:0", "instructions": a.instructions,
-        "can_speak": a.can_speak, "disclosure": a.disclosure, "doc_name": a.doc_name,
+        "id": a.id, "name": a.name, "mode": a.mode, "role": a.role,
+        "instructions": a.instructions, "doc_name": a.doc_name,
         "doc_chars": len(a.doc_text or ""), "created_at": iso(a.created_at),
+        "doc_indexed": db.query(PdfChunk.id).filter(
+            PdfChunk.user_id == a.user_id, PdfChunk.agent_id == a.id
+        ).first() is not None,
     }
 
 
@@ -369,7 +364,7 @@ def own_agent(db: DB, user: User, agent_id: int) -> Agent:
 @app.get("/api/agents")
 def list_agents(user: User = Depends(current_user), db: DB = Depends(get_db)):
     rows = db.query(Agent).filter(Agent.user_id == user.id).order_by(Agent.created_at.desc()).all()
-    return [agent_out(a) for a in rows]
+    return [agent_out(a, db) for a in rows]
 
 
 @app.post("/api/agents", status_code=201)
@@ -377,12 +372,12 @@ def create_agent(body: AgentIn, user: User = Depends(current_user), db: DB = Dep
     a = Agent(user_id=user.id, **body.model_dump())
     db.add(a)
     db.commit()
-    return agent_out(a)
+    return agent_out(a, db)
 
 
 @app.get("/api/agents/{agent_id}")
 def get_agent(agent_id: int, user: User = Depends(current_user), db: DB = Depends(get_db)):
-    return agent_out(own_agent(db, user, agent_id))
+    return agent_out(own_agent(db, user, agent_id), db)
 
 
 @app.put("/api/agents/{agent_id}")
@@ -391,7 +386,7 @@ def update_agent(agent_id: int, body: AgentIn, user: User = Depends(current_user
     for k, v in body.model_dump().items():
         setattr(a, k, v)
     db.commit()
-    return agent_out(a)
+    return agent_out(a, db)
 
 
 @app.delete("/api/agents/{agent_id}", status_code=204)
@@ -401,6 +396,7 @@ def delete_agent(agent_id: int, user: User = Depends(current_user), db: DB = Dep
     if busy:
         raise HTTPException(409, f"This agent has {busy} upcoming meeting(s). Cancel them first")
     db.query(Meeting).filter(Meeting.agent_id == a.id).delete()
+    db.execute(delete(PdfChunk).where(PdfChunk.user_id == user.id, PdfChunk.agent_id == a.id))
     db.delete(a)
     db.commit()
 
@@ -416,22 +412,39 @@ async def upload_document(
     if len(data) > MAX_PDF_BYTES:
         raise HTTPException(413, "The PDF is larger than 10 MB")
     try:
-        text = "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(data)).pages).strip()
+        pages = [(page.extract_text() or "").strip() for page in PdfReader(io.BytesIO(data)).pages]
+        text = "\n".join(pages).strip()
     except Exception:
         raise HTTPException(422, "Couldn't read this PDF")
     if not text:
         raise HTTPException(422, "No readable text in this PDF. Scanned documents aren't supported yet")
-    a.doc_name, a.doc_text = file.filename, text[:MAX_DOC_CHARS]
+    # Keep the same bounded text that is stored and indexed.
+    remaining = MAX_DOC_CHARS
+    bounded_pages = []
+    for page in pages:
+        bounded_pages.append(page[:remaining])
+        remaining -= len(bounded_pages[-1])
+        if remaining <= 0:
+            break
+    # End the document read transaction before waiting on the embedding API.
     db.commit()
-    return agent_out(a)
+    a.doc_name, a.doc_text = file.filename, "\n".join(bounded_pages)
+    try:
+        await index_pdf(db, user.id, a.id, bounded_pages)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(503, f"Could not index this PDF for semantic search: {exc}")
+    db.commit()
+    return agent_out(a, db)
 
 
 @app.delete("/api/agents/{agent_id}/document")
 def remove_document(agent_id: int, user: User = Depends(current_user), db: DB = Depends(get_db)):
     a = own_agent(db, user, agent_id)
     a.doc_name = a.doc_text = None
+    db.execute(delete(PdfChunk).where(PdfChunk.user_id == user.id, PdfChunk.agent_id == agent_id))
     db.commit()
-    return agent_out(a)
+    return agent_out(a, db)
 
 
 # ---------- meetings ----------
@@ -495,6 +508,10 @@ def list_meetings(user: User = Depends(current_user), db: DB = Depends(get_db)):
 @app.post("/api/meetings", status_code=201)
 def schedule_meetings(body: ScheduleIn, user: User = Depends(current_user), db: DB = Depends(get_db)):
     agent = own_agent(db, user, body.agent_id)
+    if agent.mode not in ("interviewer", "business"):
+        raise HTTPException(409, "Expert mode is coming soon")
+    if agent.mode == "business" and not agent.doc_text:
+        raise HTTPException(409, "Add a business PDF before scheduling this agent")
     now = utcnow()
     spans: list[tuple[datetime, datetime]] = []
     for i, it in enumerate(body.items):
@@ -522,7 +539,7 @@ def schedule_meetings(body: ScheduleIn, user: User = Depends(current_user), db: 
 
     created = []
     for it, (start, _) in zip(body.items, spans):
-        behavior = it.behavior if agent.can_speak else "listen_only"
+        behavior = it.behavior
         m = Meeting(
             user_id=user.id, agent_id=agent.id, title=it.title.strip() or f"{agent.name} meeting",
             meeting_url=it.meeting_url, start_at=start, duration_minutes=it.duration_minutes,

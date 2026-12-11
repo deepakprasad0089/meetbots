@@ -115,6 +115,7 @@ class Session:
             "decisions": [],
             "action_items": [],
             "feedback": None,
+            "summary_status": "pending" if segments else "empty",
         }
 
     def set_status(self, status: str) -> None:

@@ -10,12 +10,28 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 from pathlib import Path
 from typing import Callable
 
 from playwright.sync_api import BrowserContext, Playwright
 
 Log = Callable[..., None]
+_PROFILE_AUTH_LOCK = threading.Lock()
+_PROFILE_AUTH_USERS: set[int] = set()
+
+
+def set_profile_auth_in_progress(user_id: int, active: bool) -> None:
+    with _PROFILE_AUTH_LOCK:
+        if active:
+            _PROFILE_AUTH_USERS.add(user_id)
+        else:
+            _PROFILE_AUTH_USERS.discard(user_id)
+
+
+def profile_auth_in_progress(user_id: int) -> bool:
+    with _PROFILE_AUTH_LOCK:
+        return user_id in _PROFILE_AUTH_USERS
 
 
 def bot_profiles_dir() -> Path:

@@ -5,7 +5,7 @@ sqlalchemy>=2.0
 pyjwt>=2.8
 pypdf>=4.3
 python-multipart>=0.0.9
-playwright>=1.47
+playwright==1.64.0
 python-dotenv>=1.0
 pipecat-ai[google]>=1.18.0
 numpy>=1.26.4

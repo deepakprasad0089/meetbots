@@ -52,6 +52,19 @@ function ReportTabs({ meeting }: { meeting: Meeting }) {
             {r.decisions.length > 0 && <><h3>Decisions</h3><ul>{r.decisions.map((d, i) => <li key={i}>{d}</li>)}</ul></>}
             {r.action_items.length > 0 && <><h3>Action items</h3><ul>{r.action_items.map((d, i) => <li key={i}>{d}</li>)}</ul></>}
           </div>
+        ) : r?.summary_status === "pending" || (!r?.summary_status && (r?.transcript.length ?? 0) > 0) ? (
+          <div className="summary-generating" role="status" aria-live="polite">
+            <span className="summary-spinner" aria-hidden="true" />
+            <div>
+              <h2>Creating meeting summary</h2>
+              <p>Reading the transcript and preparing decisions and action items…</p>
+            </div>
+          </div>
+        ) : r?.summary_status === "failed" ? (
+          <Empty
+            title="Summary couldn't be generated"
+            text="The full transcript is still available. You can view it in the Transcript tab."
+          />
         ) : (
           <Empty title="No notes yet" text="A summary, decisions and action items are written from the transcript after the meeting." />
         ))}

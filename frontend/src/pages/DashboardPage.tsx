@@ -12,7 +12,7 @@ const GOOGLE_AUTH_LABEL: Record<GoogleMeetAuthStatus["status"], string> = {
   authenticating: "Sign-in in progress",
   connected: "Connected",
   needs_login: "Sign-in needed",
-  busy: "Meeting in progress",
+  busy: "Browser busy",
   error: "Could not connect",
 };
 
@@ -112,14 +112,23 @@ export default function DashboardPage() {
           </div>
           <p>{googleAuth.message}</p>
           <p className="muted">
-            Google sign-in opens a separate browser on the machine running the backend. Complete the password and any MFA
-            prompts there; that account is used for this dashboard user's meetings.
+            Google sign-in opens a private browser view for your account. Complete the password and any MFA prompts there.
+            Only the signed-in owner can view this temporary sign-in session.
           </p>
         </div>
         <button className="primary" onClick={connectGoogle} disabled={googleAuthPending}>
           {googleAuthPending ? "Waiting for Google sign-in…" : googleAuth.status === "connected" ? "Reconnect Google" : "Connect Google"}
         </button>
       </section>
+
+      {googleAuth.status === "authenticating" && (
+        <section className="panel browser-login" aria-label="Google sign-in browser">
+          <iframe
+            title="Google sign-in browser"
+            src="/api/google-meet-auth/desktop/vnc.html?autoconnect=true&resize=scale&path=api/google-meet-auth/desktop/websockify"
+          />
+        </section>
+      )}
 
       <div className="cards">
         <button className="card card-new" onClick={() => setCreating(true)}>

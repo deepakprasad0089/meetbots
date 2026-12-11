@@ -34,7 +34,7 @@ export default function AuthPage({ mode }: { mode: "login" | "signup" }) {
   return (
     <div className="auth">
       <section className="auth-pitch">
-        <span className="wordmark">Meeting Representative</span>
+        <span className="wordmark">MeetBots</span>
         <h1>Send an agent to the meetings you can't attend.</h1>
         <p>
           Give it a role and your instructions. It joins Google Meet at the time you set, interviews or listens, and hands

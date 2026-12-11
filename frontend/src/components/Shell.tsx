@@ -6,7 +6,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   return (
     <div className="shell">
       <nav className="rail" aria-label="Main">
-        <span className="wordmark">Meeting Representative</span>
+        <span className="wordmark">MeetBots</span>
         <ul>
           <li><NavLink to="/" end>Agents</NavLink></li>
           <li><NavLink to="/meetings">All meetings</NavLink></li>

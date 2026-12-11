@@ -74,6 +74,8 @@ export interface Report {
   decisions: string[];
   action_items: string[];
   feedback: { overall: string; strengths: string[]; concerns: string[]; recommendation: string | null } | null;
+  summary_status?: "pending" | "ready" | "failed" | "empty";
+  summary_error?: string;
 }
 
 export interface Meeting {

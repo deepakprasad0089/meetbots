@@ -1,0 +1,30 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      MR_SECRET: ${MR_SECRET:?Set MR_SECRET in the .env file}
+      MR_COOKIE_SECURE: ${MR_COOKIE_SECURE:-1}
+      MR_BOT_PROFILES_DIR: /data/google-profiles
+      MR_BROWSER_CHANNEL: chromium
+      MR_HEADLESS: "1"
+      MR_DATABASE_URL: sqlite:////app/backend/data/data.db
+      MR_JOIN_MODE: ${MR_JOIN_MODE:-auto}
+    volumes:
+      - meetbots-data:/app/backend/data
+      - google-profiles:/data/google-profiles
+    shm_size: "1gb"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+
+volumes:
+  meetbots-data:
+  google-profiles:

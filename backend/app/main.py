@@ -1,5 +1,7 @@
 import io
+import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -8,19 +10,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from pypdf import PdfReader
 from sqlalchemy.orm import Session as DB
+from dotenv import load_dotenv
+
+load_dotenv()
 
 from . import scheduler
-from .browser import bot_profile_dir, bot_profile_ready
+from .browser import bot_profile_dir, bot_profile_ready, set_profile_auth_in_progress
 from .db import Agent, Meeting, User, init_db, utcnow
-from .security import current_user, get_db, hash_password, make_token, verify_password
+from .security import browser_ticket_user_id, current_user, get_db, hash_password, make_browser_ticket, make_token, verify_password
 from .store import store
-from dotenv import load_dotenv
-load_dotenv()
 
 
 MEET_URL = re.compile(r"^https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}(\?.*)?$")
@@ -37,7 +40,7 @@ async def lifespan(_: FastAPI):
     scheduler.stop()
 
 
-app = FastAPI(title="Meeting Representative", lifespan=lifespan)
+app = FastAPI(title="MeetBots", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -54,10 +57,12 @@ _google_auth_lock = threading.Lock()
 _google_auth_processes: dict[int, subprocess.Popen] = {}
 _google_auth_states: dict[int, str] = {}
 _google_auth_messages: dict[int, str] = {}
+_google_auth_owner: int | None = None
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
 def _watch_google_auth_process(user_id: int, process: subprocess.Popen) -> None:
+    global _google_auth_owner
     exit_code = process.wait()
     with _google_auth_lock:
         if exit_code == 0:
@@ -68,6 +73,9 @@ def _watch_google_auth_process(user_id: int, process: subprocess.Popen) -> None:
             _google_auth_messages[user_id] = "Google sign-in was not completed. Try connecting again."
         if _google_auth_processes.get(user_id) is process:
             _google_auth_processes.pop(user_id, None)
+            if _google_auth_owner == user_id:
+                _google_auth_owner = None
+            set_profile_auth_in_progress(user_id, False)
 
 
 def _refresh_google_auth_process(user_id: int) -> None:
@@ -145,31 +153,51 @@ def google_meet_auth_status(user: User = Depends(current_user)):
 
 
 @app.post("/api/google-meet-auth/login")
-def start_google_meet_auth(user: User = Depends(current_user)):
+def start_google_meet_auth(response: Response, user: User = Depends(current_user), db: DB = Depends(get_db)):
+    global _google_auth_owner
     _refresh_google_auth_process(user.id)
+    active_meeting = db.query(Meeting).filter(Meeting.user_id == user.id, Meeting.status == "running").first()
+    if active_meeting:
+        return {
+            "status": "busy",
+            "message": "A meeting is using this Google session. Reconnect after the meeting ends.",
+        }
     with _google_auth_lock:
+        if _google_auth_owner is not None and _google_auth_owner != user.id:
+            return {
+                "status": "busy",
+                "message": "Another user is completing Google sign-in. Try again in a few minutes.",
+            }
         existing = _google_auth_processes.get(user.id)
         if existing is not None and existing.poll() is None:
+            _set_browser_ticket(response, user.id)
             return {
                 "status": "authenticating",
                 "message": "Sign-in is already in progress in the Chrome window.",
             }
 
+        _google_auth_owner = user.id
+        set_profile_auth_in_progress(user.id, True)
         _google_auth_states[user.id] = "starting"
         _google_auth_messages[user.id] = "Opening Chrome for Google sign-in."
         profile_dir = bot_profile_dir(user.id)
         profile_dir.mkdir(parents=True, exist_ok=True)
         try:
+            process_options = {"start_new_session": True} if os.name != "nt" else {}
             process = subprocess.Popen(
                 [sys.executable, "-m", "app.bot_login", "--profile-dir", str(profile_dir)],
                 cwd=BACKEND_DIR,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                **process_options,
             )
             _google_auth_processes[user.id] = process
             _google_auth_states[user.id] = "authenticating"
             _google_auth_messages[user.id] = "Sign-in in progress. Complete the prompts in the Chrome window."
+            _set_browser_ticket(response, user.id)
         except OSError as exc:
+            _google_auth_owner = None
+            set_profile_auth_in_progress(user.id, False)
             _google_auth_processes.pop(user.id, None)
             _google_auth_states[user.id] = "error"
             _google_auth_messages[user.id] = f"Could not open Google sign-in: {exc}"
@@ -185,6 +213,65 @@ def start_google_meet_auth(user: User = Depends(current_user)):
         "status": "authenticating",
         "message": "Sign-in in progress. Complete the prompts in the Chrome window.",
     }
+
+
+def _set_browser_ticket(response: Response, user_id: int) -> None:
+    response.set_cookie(
+        key="mr_browser_ticket",
+        value=make_browser_ticket(user_id),
+        max_age=20 * 60,
+        httponly=True,
+        secure=os.environ.get("MR_COOKIE_SECURE", "1") == "1",
+        samesite="strict",
+        path="/api/google-meet-auth/desktop",
+    )
+
+
+@app.get("/api/google-meet-auth/desktop-authorize")
+def authorize_browser_view(request: Request):
+    """Nginx auth_request endpoint; only the active sign-in owner gets the noVNC view."""
+    ticket = request.cookies.get("mr_browser_ticket", "")
+    user_id = browser_ticket_user_id(ticket)
+    if user_id is None:
+        raise HTTPException(401, "Browser sign-in access expired")
+    _refresh_google_auth_process(user_id)
+    with _google_auth_lock:
+        process = _google_auth_processes.get(user_id)
+        allowed = (
+            _google_auth_owner == user_id
+            and _google_auth_states.get(user_id) == "authenticating"
+            and process is not None
+            and process.poll() is None
+        )
+    if not allowed:
+        raise HTTPException(403, "This browser sign-in is no longer active")
+    return Response(status_code=204)
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response, request: Request):
+    """Revoke the temporary browser view and close any unfinished sign-in process."""
+    global _google_auth_owner
+    user_id = browser_ticket_user_id(request.cookies.get("mr_browser_ticket", ""))
+    if user_id is not None:
+        with _google_auth_lock:
+            process = _google_auth_processes.get(user_id)
+            if _google_auth_owner == user_id and process is not None and process.poll() is None:
+                if os.name == "nt":
+                    process.terminate()
+                else:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+    response.delete_cookie(
+        key="mr_browser_ticket",
+        path="/api/google-meet-auth/desktop",
+        secure=os.environ.get("MR_COOKIE_SECURE", "1") == "1",
+        httponly=True,
+        samesite="strict",
+    )
+    return {"ok": True}
 
 
 # ---------- agents ----------
@@ -315,13 +402,16 @@ def meeting_out(m: Meeting, agent: Agent | None) -> dict:
     live = None
     if m.status == "running" and m.session_id and (s := store.get(m.session_id)):
         live = s.to_dict()
+    report = dict(m.report) if m.report else None
+    if report and report.get("transcript") and not report.get("summary") and not report.get("summary_status"):
+        report["summary_status"] = "pending"
     return {
         "id": m.id, "agent_id": m.agent_id, "agent_name": agent.name if agent else "Deleted agent",
         "agent_mode": agent.mode if agent else "general", "title": m.title, "meeting_url": m.meeting_url,
         "start_at": iso(m.start_at), "end_at": iso(m.start_at + timedelta(minutes=m.duration_minutes)),
         "duration_minutes": m.duration_minutes, "specific_instructions": m.specific_instructions,
         "behavior": m.behavior, "status": m.status, "exit_reason": m.exit_reason,
-        "log": m.log or [], "live": live, "report": m.report,
+        "log": m.log or [], "live": live, "report": report,
     }
 
 

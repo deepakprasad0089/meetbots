@@ -17,6 +17,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(hasToken());
 
   const signOut = useCallback(() => {
+    void api.logout().catch(() => {});
     setToken(null);
     setUser(null);
   }, []);

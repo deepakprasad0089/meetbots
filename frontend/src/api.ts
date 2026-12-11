@@ -58,6 +58,7 @@ export const api = {
   signup: (b: SignUpInput) => json<{ token: string; user: User }>("/auth/signup", { method: "POST", body: body(b) }),
   login: (email: string, password: string) =>
     json<{ token: string; user: User }>("/auth/login", { method: "POST", body: body({ email, password }) }),
+  logout: () => json<{ ok: boolean }>("/auth/logout", { method: "POST" }),
   me: () => json<User>("/me"),
   googleMeetAuthStatus: () => json<GoogleMeetAuthStatus>("/google-meet-auth/status"),
   startGoogleMeetAuth: () => json<GoogleMeetAuthStatus>("/google-meet-auth/login", { method: "POST" }),

@@ -264,8 +264,15 @@ def _watch(page: Page, s: Session) -> str:
     rejoin_clicks = 0
     last_rejoin = 0.0
 
-    participant_tracker = ParticipantTracker(page=page, log=s.log)
+    participant_tracker = ParticipantTracker(
+        page=page,
+        log=s.log,
+        bot_label="Bot",
+        bot_names=[s.display_name],
+    )
     last_participant_check = 0.0
+    last_speaker_check = 0.0
+    utterance_start: float | None = None
 
     transcriber = None
     recorder = None
@@ -273,14 +280,23 @@ def _watch(page: Page, s: Session) -> str:
     capture_errors = 0
 
     def on_transcript(event):
+        nonlocal utterance_start
         event_type = event.get("type")
         message = event.get("text", "")
+        timestamp = event.get("timestamp")
+
+        # Attribute the text to whoever was speaking while it was said: from the first
+        # interim of this utterance until now (not just "who is on screen right now").
+        now = time.time()
+        if event_type in ("interim", "final") and utterance_start is None:
+            utterance_start = now
         speaker = (
-            participant_tracker.current_speaker
-            or event.get("speaker")
+            participant_tracker.speaker_for(utterance_start, now)
+            or participant_tracker.current_speaker
             or "Unknown participant"
         )
-        timestamp = event.get("timestamp")
+        if event_type == "final":
+            utterance_start = None
 
         if event_type == "interim" and message:
             s.add_transcript(
@@ -424,9 +440,12 @@ def _watch(page: Page, s: Session) -> str:
                     if missing >= 3 or RE_ENDED.search(_body(page)):
                         return "call_ended"
 
+                if t - last_speaker_check >= 0.4:
+                    participant_tracker.poll_active_speaker()
+                    last_speaker_check = t
+
                 if t - last_participant_check >= 3:
                     participant_tracker.poll()
-                    participant_tracker.poll_active_speaker()
                     last_participant_check = t
 
                 if (
@@ -437,7 +456,7 @@ def _watch(page: Page, s: Session) -> str:
                     _leave(page, s)
                     return "max_duration"
 
-            time.sleep(1)
+            time.sleep(0.4 if call_started is not None else 1)
 
     finally:
         s.log("Stopping meeting audio components")

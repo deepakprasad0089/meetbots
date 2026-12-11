@@ -48,12 +48,23 @@ export interface LogEntry {
   level: "info" | "warn" | "error";
 }
 
+export interface TranscriptEntry {
+  meeting_id?: number | string | null;
+  t: string;
+  speaker: string;
+  text: string;
+  is_final?: boolean;
+}
+
 export interface LiveSession {
   id: string;
+  meeting_id?: number | null;
   status: LiveStatus;
   stage: number;
   exit_reason: string | null;
   logs: LogEntry[];
+  transcript?: TranscriptEntry[];
+  interim_transcript?: TranscriptEntry | null;
   has_screenshot: boolean;
 }
 

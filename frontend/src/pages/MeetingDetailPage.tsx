@@ -155,6 +155,27 @@ export default function MeetingDetailPage() {
             <>
               <Stepper stage={m.live.stage} failed={m.live.status === "failed"} />
               <Preview meetingId={m.id} live={m.live} />
+              {(Boolean(m.live.transcript?.length) || m.live.interim_transcript) && (
+                <section aria-label="Live transcript">
+                  <h3>Live transcript</h3>
+                  <ol className="transcript">
+                    {(m.live.transcript ?? []).map((l, i) => (
+                      <li key={`${l.t}-${i}`}>
+                        <time>{fmtTime(l.t)}</time>
+                        <strong>{l.speaker}</strong>
+                        <span>{l.text}</span>
+                      </li>
+                    ))}
+                    {m.live.interim_transcript && (
+                      <li className="interim">
+                        <time>{fmtTime(m.live.interim_transcript.t)}</time>
+                        <strong>{m.live.interim_transcript.speaker}</strong>
+                        <span>{m.live.interim_transcript.text}</span>
+                      </li>
+                    )}
+                  </ol>
+                </section>
+              )}
               <Log entries={m.live.logs} />
             </>
           ) : (

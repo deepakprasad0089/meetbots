@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import sys
 import time
+import argparse
+from pathlib import Path
 from urllib.parse import urlparse
 
 from playwright.sync_api import sync_playwright
@@ -34,8 +36,12 @@ def _signed_in(page) -> bool:
 
 
 def main(argv: list[str]) -> int:
-    check = "--check" in argv
-    profile = bot_profile_dir()
+    parser = argparse.ArgumentParser(description="Sign in to Google for the meeting bot")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--profile-dir", type=str)
+    args = parser.parse_args(argv)
+    check = args.check
+    profile = Path(args.profile_dir).expanduser() if args.profile_dir else bot_profile_dir()
     profile.mkdir(parents=True, exist_ok=True)
     log = lambda msg, level="info": print(f"[{level}] {msg}")
     with sync_playwright() as p:

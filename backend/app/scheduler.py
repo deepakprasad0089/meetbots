@@ -8,6 +8,7 @@ from datetime import timedelta
 
 from sqlalchemy import update
 
+from .browser import bot_profile_dir
 from .db import Agent, Meeting, SessionLocal, utcnow
 from .joiner import FAILED_REASONS, run_session
 from .store import Session, store
@@ -24,6 +25,8 @@ def _finalize(meeting_id: int, s: Session) -> None:
         m.status = "failed" if s.exit_reason in FAILED_REASONS or s.status == "failed" else "completed"
         m.exit_reason = s.exit_reason
         m.log = s.logs
+        if s.transcript or m.report is None:
+            m.report = s.build_report()
         db.commit()
 
 
@@ -41,6 +44,8 @@ def _start(m: Meeting, agent: Agent, remaining_s: int) -> None:
         lobby_timeout_s=min(600, max(30, remaining_s)),
         max_duration_s=remaining_s,
         headless=HEADLESS,
+        profile_dir=str(bot_profile_dir(m.user_id)),
+        meeting_id=m.id,
         deadline=time.time() + remaining_s,
     )
     s.log(f'Starting "{m.title}" with agent {agent.name}')

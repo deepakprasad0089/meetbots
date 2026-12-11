@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from app import joiner, main
+from app.participant_tracker import ParticipantTracker
 from app.store import Session
 
 
@@ -91,18 +92,18 @@ class ClassificationTests(unittest.TestCase):
 
 class GoogleMeetAuthTests(unittest.TestCase):
     def setUp(self):
-        main._google_auth_process = None
-        main._google_auth_state = "unknown"
-        main._google_auth_message = "Connect or verify the Google account used for this user's meetings."
+        main._google_auth_processes.clear()
+        main._google_auth_states.clear()
+        main._google_auth_messages.clear()
 
     def test_status_needs_login_without_profile(self):
         with patch("app.main.bot_profile_ready", return_value=False):
-            status = main.google_meet_auth_status(Mock())
+            status = main.google_meet_auth_status(Mock(id=42))
         self.assertEqual(status["status"], "needs_login")
 
     def test_status_connected_with_profile(self):
         with patch("app.main.bot_profile_ready", return_value=True):
-            status = main.google_meet_auth_status(Mock())
+            status = main.google_meet_auth_status(Mock(id=42))
         self.assertEqual(status["status"], "connected")
 
     def test_login_launches_bot_login_process(self):
@@ -112,11 +113,12 @@ class GoogleMeetAuthTests(unittest.TestCase):
 
         with patch("app.main.subprocess.Popen", return_value=process) as popen, \
              patch("app.main.threading.Thread", return_value=thread):
-            status = main.start_google_meet_auth(Mock())
+            status = main.start_google_meet_auth(Mock(id=42))
 
         popen.assert_called_once()
         args, kwargs = popen.call_args
-        self.assertEqual(args[0][-2:], ["-m", "app.bot_login"])
+        self.assertIn("app.bot_login", args[0])
+        self.assertIn("--profile-dir", args[0])
         self.assertEqual(kwargs["cwd"], main.BACKEND_DIR)
         thread.start.assert_called_once()
         self.assertEqual(status["status"], "authenticating")

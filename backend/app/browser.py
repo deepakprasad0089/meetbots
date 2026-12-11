@@ -18,21 +18,31 @@ from playwright.sync_api import BrowserContext, Playwright
 Log = Callable[..., None]
 
 
-def bot_profile_dir() -> Path:
-    """Persistent Chrome profile for the dedicated bot Google account."""
-    override = os.environ.get("MR_BOT_PROFILE_DIR")
+def bot_profiles_dir() -> Path:
+    """Root containing isolated Chrome profiles."""
+    override = os.environ.get("MR_BOT_PROFILES_DIR") or os.environ.get("MR_BOT_PROFILE_DIR")
     if override:
         return Path(override).expanduser()
     if os.name == "nt":
         root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-        return root / "MeetingRepresentative" / "BotProfile"
+        return root / "MeetingRepresentative" / "BotProfiles"
     root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-    return root / "meeting-representative" / "bot-profile"
+    return root / "meeting-representative" / "bot-profiles"
 
 
-def bot_profile_ready() -> bool:
-    """True once ``python -m app.bot_login`` has created the profile."""
-    d = bot_profile_dir()
+def bot_profile_dir(user_id: int | str | None = None) -> Path:
+    """Persistent Chrome profile for one dashboard user, or the legacy default."""
+    if user_id is None:
+        override = os.environ.get("MR_BOT_PROFILE_DIR")
+        if override:
+            return Path(override).expanduser()
+        return bot_profiles_dir() / "default"
+    return bot_profiles_dir() / f"user-{int(user_id)}"
+
+
+def bot_profile_ready(user_id: int | str | None = None) -> bool:
+    """True once ``python -m app.bot_login`` has created the selected profile."""
+    d = bot_profile_dir(user_id)
     return (d / "Default").is_dir() or (d / "Local State").is_file()
 
 

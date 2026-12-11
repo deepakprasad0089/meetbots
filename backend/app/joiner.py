@@ -23,10 +23,15 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .audio_recorder import WindowsAudioRecorder
+from .transcription.gemini_live import GeminiLiveTranscriber
+from .participant_tracker import ParticipantTracker
+
 from playwright.sync_api import Page, sync_playwright
 
 from .browser import bot_profile_dir, bot_profile_ready, new_guest_profile_dir, open_context
 from .store import Session, _now
+from .participant_tracker import ParticipantTracker
 
 DEBUG_DIR = Path(__file__).resolve().parent.parent / "debug"
 JOIN_MODE = os.environ.get("MR_JOIN_MODE", "auto").lower()  # auto | guest | account
@@ -65,7 +70,13 @@ FAILED_REASONS = RETRYABLE | {
     "profile_busy",
 }
 
-_PROFILE_LOCK = threading.Lock()  # one Chrome may use the bot profile at a time
+_PROFILE_LOCKS: dict[str, threading.Lock] = {}
+_PROFILE_LOCKS_LOCK = threading.Lock()
+
+
+def _profile_lock(profile_dir: str) -> threading.Lock:
+    with _PROFILE_LOCKS_LOCK:
+        return _PROFILE_LOCKS.setdefault(profile_dir, threading.Lock())
 
 
 class JoinError(Exception):
@@ -242,6 +253,8 @@ def _leave(page: Page, s: Session) -> None:
         s.log("Left the call")
 
 
+
+
 def _watch(page: Page, s: Session) -> str:
     lobby_deadline = time.time() + s.lobby_timeout_s
     call_started: float | None = None
@@ -251,58 +264,199 @@ def _watch(page: Page, s: Session) -> str:
     rejoin_clicks = 0
     last_rejoin = 0.0
 
-    while True:
-        t = time.time()
-        in_call = _has_button(page, RE_LEAVE)
+    participant_tracker = ParticipantTracker(page=page, log=s.log)
+    last_participant_check = 0.0
 
-        if s.stop.is_set():
-            if in_call:
-                _leave(page, s)
-            return "left_by_user"
+    transcriber = None
+    recorder = None
+    audio_started = False
+    capture_errors = 0
 
-        if t - last_shot > 3:
-            _snapshot(page, s)
-            last_shot = t
+    def on_transcript(event):
+        event_type = event.get("type")
+        message = event.get("text", "")
+        speaker = (
+            participant_tracker.current_speaker
+            or event.get("speaker")
+            or "Unknown participant"
+        )
+        timestamp = event.get("timestamp")
 
-        if call_started is None:
-            if in_call:
-                call_started = t
-                s.set_status("in_call")
-                s.log("Admitted. The agent is in the call")
+        if event_type == "interim" and message:
+            s.add_transcript(
+                message,
+                speaker=speaker,
+                timestamp=timestamp,
+                is_final=False,
+            )
+        elif event_type == "final" and message:
+            if s.add_transcript(
+                message,
+                speaker=speaker,
+                timestamp=timestamp,
+                is_final=True,
+            ):
+                s.log(f"Transcript: {message}")
+        elif event_type == "assistant" and message:
+            if s.add_transcript(
+                message,
+                speaker=event.get("speaker") or "Agent",
+                timestamp=timestamp,
+                is_final=True,
+            ):
+                s.log(f"Agent: {message}")
+        elif event_type == "status" and message:
+            s.log(message)
+        elif event_type == "error" and message:
+            s.log(f"Gemini error: {message}", "warn")
+        elif event_type == "warning" and message:
+            s.log(message, "warn")
+
+    def on_audio(audio_bytes, error):
+        nonlocal capture_errors
+        if error:
+            capture_errors += 1
+            s.log(f"Audio capture error: {error}", "warn")
+            if transcriber:
+                transcriber.handle_interruption()
+            return
+
+        capture_errors = 0
+        if audio_bytes and transcriber:
+            transcriber.submit_audio(audio_bytes)
+
+    try:
+        while True:
+            t = time.time()
+            in_call = _has_button(page, RE_LEAVE)
+
+            if s.stop.is_set():
+                if in_call:
+                    _leave(page, s)
+                return "left_by_user"
+
+            if t - last_shot > 3:
+                _snapshot(page, s)
+                last_shot = t
+
+            if call_started is None:
+                if in_call:
+                    call_started = t
+                    s.set_status("in_call")
+                    s.log("Admitted. The agent is in the call")
+
+                    participant_tracker.start()
+
+                    try:
+                        transcriber = GeminiLiveTranscriber(
+                            on_transcript=on_transcript,
+                            meeting_id=s.meeting_id if s.meeting_id is not None else s.id,
+                            sample_rate=16000,
+                        )
+                        transcriber.start()
+
+                        recorder = WindowsAudioRecorder(
+                            on_audio=on_audio,
+                            sample_rate=16000,
+                            chunk_duration=0.2,
+                            log=s.log,
+                        )
+                        recorder.start()
+
+                        audio_started = True
+                        s.log("Live audio transcription started")
+
+                    except Exception as exc:
+                        if recorder:
+                            with contextlib.suppress(Exception):
+                                recorder.stop()
+                            recorder = None
+                        if transcriber:
+                            with contextlib.suppress(Exception):
+                                transcriber.stop()
+                            transcriber = None
+                        s.log(
+                            f"Could not start audio transcription: {exc}",
+                            "warn"
+                        )
+
+                else:
+                    body = _body(page)
+
+                    if RE_HOST_DENIED.search(body) or RE_REMOVED.search(body):
+                        return "not_admitted"
+
+                    if RE_NO_RESPONSE.search(body):
+                        return "lobby_timeout"
+
+                    if RE_BLOCKED.search(body):
+                        return "blocked_by_google"
+
+                    if _on_google_sign_in(page, body):
+                        return "login_required"
+
+                    if not lobby_logged and RE_LOBBY.search(body):
+                        s.log("Waiting room: the host has to let the agent in")
+                        lobby_logged = True
+
+                    if (
+                        rejoin_clicks < 3
+                        and t - last_rejoin > 3
+                        and _click_if_present(page, RE_JOIN)
+                    ):
+                        rejoin_clicks += 1
+                        last_rejoin = t
+                        s.log("Confirmed a pre-join notice")
+
+                    if t > lobby_deadline or (s.deadline and t > s.deadline):
+                        s.log(
+                            f"Nobody admitted the agent within "
+                            f"{s.lobby_timeout_s // 60} min",
+                            "warn"
+                        )
+                        return "lobby_timeout"
+
             else:
-                body = _body(page)
-                if RE_HOST_DENIED.search(body) or RE_REMOVED.search(body):
-                    return "not_admitted"
-                if RE_NO_RESPONSE.search(body):
-                    return "lobby_timeout"
-                if RE_BLOCKED.search(body):
-                    return "blocked_by_google"
-                if _on_google_sign_in(page, body):
-                    return "login_required"
-                if not lobby_logged and RE_LOBBY.search(body):
-                    s.log("Waiting room: the host has to let the agent in")
-                    lobby_logged = True
-                # "This meeting is being recorded" style dialogs show a second join button.
-                if rejoin_clicks < 3 and t - last_rejoin > 3 and _click_if_present(page, RE_JOIN):
-                    rejoin_clicks += 1
-                    last_rejoin = t
-                    s.log("Confirmed a pre-join notice")
-                if t > lobby_deadline or (s.deadline and t > s.deadline):
-                    s.log(f"Nobody admitted the agent within {s.lobby_timeout_s // 60} min", "warn")
-                    return "lobby_timeout"
-        else:
-            if in_call:
-                missing = 0
-            else:
-                missing += 1
-                if missing >= 3 or RE_ENDED.search(_body(page)):
-                    return "call_ended"
-            if t - call_started > s.max_duration_s or (s.deadline and t > s.deadline):
-                s.log("Maximum duration reached, leaving", "warn")
-                _leave(page, s)
-                return "max_duration"
+                if in_call:
+                    missing = 0
+                else:
+                    missing += 1
+                    if missing >= 3 or RE_ENDED.search(_body(page)):
+                        return "call_ended"
 
-        time.sleep(1)
+                if t - last_participant_check >= 3:
+                    participant_tracker.poll()
+                    participant_tracker.poll_active_speaker()
+                    last_participant_check = t
+
+                if (
+                    t - call_started > s.max_duration_s
+                    or (s.deadline and t > s.deadline)
+                ):
+                    s.log("Maximum duration reached, leaving", "warn")
+                    _leave(page, s)
+                    return "max_duration"
+
+            time.sleep(1)
+
+    finally:
+        s.log("Stopping meeting audio components")
+
+        if recorder:
+            with contextlib.suppress(Exception):
+                recorder.stop()
+
+        if transcriber:
+            with contextlib.suppress(Exception):
+                transcriber.stop()
+
+        with contextlib.suppress(Exception):
+            participant_tracker.stop()
+
+        if audio_started:
+            s.log("Live audio transcription stopped")
+
+
 
 
 # --------------------------------------------------------------------------- attempts
@@ -323,11 +477,13 @@ def _capture(page: Page | None, s: Session, reason: str) -> None:
 def _attempt(s: Session, mode: str) -> str:
     """One full browser lifecycle. Returns an exit reason."""
     if mode == "account":
-        if not _PROFILE_LOCK.acquire(timeout=60):
+        profile_dir = s.profile_dir or str(bot_profile_dir())
+        lock = _profile_lock(profile_dir)
+        if not lock.acquire(timeout=60):
             s.log("The bot Google profile is busy with another meeting", "error")
             return "profile_busy"
-        profile_dir, temp = str(bot_profile_dir()), False
-        bot_profile_dir().mkdir(parents=True, exist_ok=True)
+        temp = False
+        Path(profile_dir).mkdir(parents=True, exist_ok=True)
     else:
         profile_dir, temp = new_guest_profile_dir(), True
 
@@ -368,7 +524,7 @@ def _attempt(s: Session, mode: str) -> str:
             reason = "browser_start_failed" if ctx is None else "error"
     finally:
         if mode == "account":
-            _PROFILE_LOCK.release()
+            lock.release()
         if temp:
             shutil.rmtree(profile_dir, ignore_errors=True)
     return reason
@@ -386,7 +542,13 @@ def _plan(mode: str, have_profile: bool) -> list[str]:
 def run_session(s: Session) -> None:
     """Thread target. Always ends with the session finished and browsers closed."""
     s.started_at = _now()
-    plan = _plan(JOIN_MODE, bot_profile_ready())
+    profile_ready = bot_profile_ready()
+    if s.profile_dir:
+        profile_ready = (
+            (Path(s.profile_dir) / "Default").is_dir()
+            or (Path(s.profile_dir) / "Local State").is_file()
+        )
+    plan = _plan(JOIN_MODE, profile_ready)
     s.log(f"Join mode: {JOIN_MODE} ({len(plan)} attempts max)")
     reason = "error"
     i = 0
@@ -406,7 +568,7 @@ def run_session(s: Session) -> None:
         if reason == "login_required":  # only a signed-in profile can fix this
             nxt = next((j for j in range(i + 1, len(plan)) if plan[j] == "account"), None)
             if nxt is None:
-                if mode != "account" and not bot_profile_ready():
+                if mode != "account" and not profile_ready:
                     s.log("Meeting needs a Google account. Run `python -m app.bot_login` once to enable it", "warn")
                 break
             i = nxt

@@ -15,10 +15,13 @@ from pypdf import PdfReader
 from sqlalchemy.orm import Session as DB
 
 from . import scheduler
-from .browser import bot_profile_ready
+from .browser import bot_profile_dir, bot_profile_ready
 from .db import Agent, Meeting, User, init_db, utcnow
 from .security import current_user, get_db, hash_password, make_token, verify_password
 from .store import store
+from dotenv import load_dotenv
+load_dotenv()
+
 
 MEET_URL = re.compile(r"^https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}(\?.*)?$")
 MAX_PDF_BYTES = 10 * 1024 * 1024
@@ -48,32 +51,30 @@ def iso(dt: datetime | None) -> str | None:
 
 
 _google_auth_lock = threading.Lock()
-_google_auth_process: subprocess.Popen | None = None
-_google_auth_state = "unknown"
-_google_auth_message = "Connect or verify the Google account used for this user's meetings."
+_google_auth_processes: dict[int, subprocess.Popen] = {}
+_google_auth_states: dict[int, str] = {}
+_google_auth_messages: dict[int, str] = {}
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
-def _watch_google_auth_process(process: subprocess.Popen) -> None:
-    global _google_auth_process, _google_auth_state, _google_auth_message
+def _watch_google_auth_process(user_id: int, process: subprocess.Popen) -> None:
     exit_code = process.wait()
     with _google_auth_lock:
         if exit_code == 0:
-            _google_auth_state = "connected"
-            _google_auth_message = "Google account is connected."
+            _google_auth_states[user_id] = "connected"
+            _google_auth_messages[user_id] = "Google account is connected."
         else:
-            _google_auth_state = "needs_login"
-            _google_auth_message = "Google sign-in was not completed. Try connecting again."
-        if _google_auth_process is process:
-            _google_auth_process = None
+            _google_auth_states[user_id] = "needs_login"
+            _google_auth_messages[user_id] = "Google sign-in was not completed. Try connecting again."
+        if _google_auth_processes.get(user_id) is process:
+            _google_auth_processes.pop(user_id, None)
 
 
-def _refresh_google_auth_process() -> None:
-    global _google_auth_process
+def _refresh_google_auth_process(user_id: int) -> None:
     with _google_auth_lock:
-        process = _google_auth_process
+        process = _google_auth_processes.get(user_id)
     if process is not None and process.poll() is not None:
-        _watch_google_auth_process(process)
+        _watch_google_auth_process(user_id, process)
 
 
 # ---------- auth ----------
@@ -126,12 +127,11 @@ def me(user: User = Depends(current_user)):
 # ---------- Google Meet account ----------
 @app.get("/api/google-meet-auth/status")
 def google_meet_auth_status(user: User = Depends(current_user)):
-    global _google_auth_process
-    _refresh_google_auth_process()
+    _refresh_google_auth_process(user.id)
     with _google_auth_lock:
-        state = _google_auth_state
-        message = _google_auth_message
-        process = _google_auth_process
+        state = _google_auth_states.get(user.id, "unknown")
+        message = _google_auth_messages.get(user.id, "Connect or verify the Google account used for this user's meetings.")
+        process = _google_auth_processes.get(user.id)
 
     if process is not None or state in ("starting", "authenticating"):
         return {"status": "authenticating", "message": "Sign-in in progress. Complete the prompts in the Chrome window."}
@@ -139,47 +139,52 @@ def google_meet_auth_status(user: User = Depends(current_user)):
         return {"status": "error", "message": message}
     if state == "needs_login":
         return {"status": "needs_login", "message": message}
-    if bot_profile_ready():
+    if bot_profile_ready(user.id):
         return {"status": "connected", "message": "Google account is connected."}
     return {"status": "needs_login", "message": "Sign in to Google to connect the meeting account."}
 
 
 @app.post("/api/google-meet-auth/login")
 def start_google_meet_auth(user: User = Depends(current_user)):
-    global _google_auth_process, _google_auth_state, _google_auth_message
-    _refresh_google_auth_process()
+    _refresh_google_auth_process(user.id)
     with _google_auth_lock:
-        if _google_auth_process is not None and _google_auth_process.poll() is None:
+        existing = _google_auth_processes.get(user.id)
+        if existing is not None and existing.poll() is None:
             return {
                 "status": "authenticating",
                 "message": "Sign-in is already in progress in the Chrome window.",
             }
 
-        _google_auth_state = "starting"
-        _google_auth_message = "Opening Chrome for Google sign-in."
+        _google_auth_states[user.id] = "starting"
+        _google_auth_messages[user.id] = "Opening Chrome for Google sign-in."
+        profile_dir = bot_profile_dir(user.id)
+        profile_dir.mkdir(parents=True, exist_ok=True)
         try:
             process = subprocess.Popen(
-                [sys.executable, "-m", "app.bot_login"],
+                [sys.executable, "-m", "app.bot_login", "--profile-dir", str(profile_dir)],
                 cwd=BACKEND_DIR,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            _google_auth_process = process
-            _google_auth_state = "authenticating"
-            _google_auth_message = "Sign-in in progress. Complete the prompts in the Chrome window."
+            _google_auth_processes[user.id] = process
+            _google_auth_states[user.id] = "authenticating"
+            _google_auth_messages[user.id] = "Sign-in in progress. Complete the prompts in the Chrome window."
         except OSError as exc:
-            _google_auth_process = None
-            _google_auth_state = "error"
-            _google_auth_message = f"Could not open Google sign-in: {exc}"
-            return {"status": "error", "message": _google_auth_message}
+            _google_auth_processes.pop(user.id, None)
+            _google_auth_states[user.id] = "error"
+            _google_auth_messages[user.id] = f"Could not open Google sign-in: {exc}"
+            return {"status": "error", "message": _google_auth_messages[user.id]}
 
     threading.Thread(
         target=_watch_google_auth_process,
-        args=(process,),
+        args=(user.id, process),
         daemon=True,
         name="google-meet-auth",
     ).start()
-    return {"status": "authenticating", "message": _google_auth_message}
+    return {
+        "status": "authenticating",
+        "message": "Sign-in in progress. Complete the prompts in the Chrome window.",
+    }
 
 
 # ---------- agents ----------

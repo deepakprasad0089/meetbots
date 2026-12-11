@@ -1,32 +1,76 @@
 # MeetBots
 
+**Your meetings, covered when you can't be there.**
+
+MeetBots lets you schedule an AI agent to join a Google Meet, take notes, and bring back a transcript and summary.
+
 ## Run with Docker
 
-Run these commands from this folder, the one containing `docker-compose.yml`. Create a local environment file and set a private signing secret:
+You need Docker Desktop with Docker Compose. Run these commands in the folder containing `docker-compose.yml`.
 
-```powershell
-Copy-Item .env.example .env
-$secret = python -c "import secrets; print(secrets.token_urlsafe(48))"
-(Get-Content .env) -replace '^MR_SECRET=.*$', "MR_SECRET=$secret" | Set-Content .env
-docker compose up --build -d
-```
+1. Copy the example settings file:
 
-Open `http://localhost:5173` and create an app account. Google sign-in remains optional in the dashboard. If a user connects Google, meetings try that user's saved browser session first. If they have not connected Google, Docker joins meetings as a guest. Google passwords are not stored by the app; browser session data is persisted on the server in the `google-profiles` volume.
+   ```powershell
+   Copy-Item .env.example .env
+   ```
 
-Useful commands:
+2. Set a private signing secret and add your Gemini API key to `.env`:
 
-```powershell
-docker compose logs -f backend
-docker compose logs -f frontend
-docker compose down
-```
+   ```powershell
+   $secret = python -c "import secrets; print(secrets.token_urlsafe(48))"
+   (Get-Content .env) -replace '^MR_SECRET=.*$', "MR_SECRET=$secret" | Set-Content .env
+   ```
 
-The database is stored in the `meetbots-data` Docker volume. Google browser profiles, which contain session cookies, are stored separately in `google-profiles`. Keep those volumes private and include them in protected backups. `docker compose down` preserves them; removing Docker volumes deletes the app data and saved Google sessions.
+   Set `GOOGLE_API_KEY` in `.env` for AI answers, PDF processing, speech, and meeting summaries. For local HTTP use, set `MR_COOKIE_SECURE=0` in `.env`.
 
-## Hosted deployment
+3. Build and start the app:
 
-The Compose frontend is an Nginx static host and same-origin reverse proxy. Publish the frontend service over HTTPS. Keep the backend API and noVNC port private; Compose does not publish either port on the host. Nginx forwards API calls and routes the sign-in browser through a short-lived, HTTP-only ticket issued to the currently signed-in app user. Google sign-in is serialized because the container uses one virtual desktop. Each user's saved browser profile remains separate and is selected by that user's database ID.
+   ```powershell
+   docker compose up --build -d
+   ```
 
-If hosting the static frontend elsewhere, configure that host or an edge proxy to forward `/api` to the backend on the same origin, including WebSocket upgrades for `/api/google-meet-auth/desktop/websockify`. Do not expose backend port `8000` or noVNC port `6080` directly to the internet. Terminate TLS at the public proxy. Set `MR_COOKIE_SECURE=1` for HTTPS; for local non-HTTPS development only, use `MR_COOKIE_SECURE=0` if the browser does not accept the sign-in ticket cookie.
+4. Open [http://localhost:5173](http://localhost:5173) and create an individual account.
 
-Use one backend replica with the current SQLite database and in-process scheduler. Google sessions can expire or require MFA again; reconnect the Google account from the dashboard when that happens. Configure the app from the project-root `.env` file beside `docker-compose.yml`. Set `GOOGLE_API_KEY` there for PDF embedding/indexing, Gemini agent answers and speech, live speech-to-text, and summaries. Configure model and browser settings in the project-root `.env`; `.env.example` documents each setting and its default. `MR_STT_MODEL` selects meeting audio transcription, while `MR_TTS_MODEL` and `MR_TTS_VOICE` select the bot's spoken replies. Business Assistant meetings require an uploaded PDF; Interviewer PDFs are optional and ground questions when attached.
+To stop the app, run `docker compose down`. To follow service output, run `docker compose logs -f backend` or `docker compose logs -f frontend`.
+
+## Architecture
+
+MeetBots runs as Docker Compose services:
+
+- **Frontend:** A React web app served by Nginx. Nginx also forwards app requests to the backend.
+- **Backend:** A FastAPI service that manages accounts, agents, meetings, reports, and the meeting schedule. It runs the meeting browser and connects to Google Meet.
+- **Knowledge service:** A private service that indexes and searches uploaded agent documents for relevant context.
+- **Data storage:** SQLite stores app data. Separate Docker volumes keep the database and saved Google browser profiles between restarts.
+- **AI services:** Gemini powers agent responses, document processing, transcription, speech, and meeting summaries.
+
+The frontend is available on port `5173` by default. The backend and browser desktop are kept inside the Docker network.
+
+## Screenshots
+
+Add screenshots of the running app in `docs/images/` and update these paths:
+
+<!-- Add screenshots here, for example:
+![MeetBots dashboard](docs/images/dashboard.png)
+![Meeting status and report](docs/images/meeting-report.png)
+-->
+
+## Features
+
+- Create individual accounts and configure interviewer or business assistant agents.
+- Schedule agents to join Google Meet calls.
+- Choose whether an agent listens quietly or can speak during a meeting.
+- Connect a Google account for saved browser sessions, or let the bot join as a guest when the meeting allows it.
+- Upload reference PDFs for agents to use as context.
+- View meeting status, transcripts, summaries, decisions, action items, and interview feedback.
+
+## Note
+
+- Google Meet access depends on the meeting host and admission settings. Guest access may not be allowed for every meeting.
+- Google sign-in is must. Saved browser sessions can expire and may need to be reconnected.
+- The database and Google browser profiles live in Docker volumes. `docker compose down` preserves them; deleting those volumes removes the stored data and sessions.
+- Keep `.env` and the `google-profiles` volume private. Do not publish the backend or browser desktop ports directly to the internet.
+- Run one backend replica with the current SQLite database and in-process meeting scheduler.
+
+## License
+
+MeetBots is licensed under the [MIT License](LICENSE).

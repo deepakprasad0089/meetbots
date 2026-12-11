@@ -2,14 +2,11 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api";
 import { useAuth } from "../auth";
-import type { AccountType } from "../types";
 
 export default function AuthPage({ mode }: { mode: "login" | "signup" }) {
   const { signIn } = useAuth();
   const signup = mode === "signup";
-  const [type, setType] = useState<AccountType>("person");
   const [name, setName] = useState("");
-  const [org, setOrg] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -21,7 +18,7 @@ export default function AuthPage({ mode }: { mode: "login" | "signup" }) {
     setError(null);
     try {
       const res = signup
-        ? await api.signup({ name, email, password, account_type: type, org_name: type === "organisation" ? org : null })
+        ? await api.signup({ name, email, password })
         : await api.login(email, password);
       signIn(res.token, res.user);
     } catch (err) {
@@ -46,28 +43,9 @@ export default function AuthPage({ mode }: { mode: "login" | "signup" }) {
         <h2>{signup ? "Create your account" : "Log in"}</h2>
 
         {signup && (
-          <fieldset className="seg" aria-label="Account type">
-            <label className={type === "person" ? "on" : ""}>
-              <input type="radio" name="type" checked={type === "person"} onChange={() => setType("person")} />
-              Individual
-            </label>
-            <label className={type === "organisation" ? "on" : ""}>
-              <input type="radio" name="type" checked={type === "organisation"} onChange={() => setType("organisation")} />
-              Organisation
-            </label>
-          </fieldset>
-        )}
-
-        {signup && (
           <label className="field">
             <span>Your name</span>
             <input required value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" />
-          </label>
-        )}
-        {signup && type === "organisation" && (
-          <label className="field">
-            <span>Organisation name</span>
-            <input required value={org} onChange={(e) => setOrg(e.target.value)} autoComplete="organization" />
           </label>
         )}
         <label className="field">

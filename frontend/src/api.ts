@@ -50,8 +50,6 @@ export interface SignUpInput {
   name: string;
   email: string;
   password: string;
-  account_type: "person" | "organisation";
-  org_name: string | null;
 }
 
 export const api = {

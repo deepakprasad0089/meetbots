@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../api";
 import Avatar from "../components/Avatar";
-import { Log, Preview, Stepper } from "../components/LiveView";
+import { Stepper } from "../components/LiveView";
 import StatusChip from "../components/StatusChip";
 import { fmtDay, fmtDuration, fmtTime } from "../lib/time";
 import type { Meeting, Report } from "../types";
@@ -14,7 +14,7 @@ const EXIT_MESSAGE: Record<string, string> = {
   not_admitted: "The host didn't let the agent in.",
   lobby_timeout: "Nobody admitted the agent before the wait limit or the scheduled end.",
   prejoin_not_found: "Couldn't find the guest join screen. The meeting may require a Google sign-in, or Meet's layout changed.",
-  error: "Something unexpected went wrong. The activity log has details.",
+  error: "Something unexpected went wrong. Please try again or contact support.",
   missed: "The server was not running at the start time, so the agent never joined.",
   server_restart: "The server restarted while the agent was in the call.",
 };
@@ -187,29 +187,6 @@ export default function MeetingDetailPage() {
                 </div>
               </div>
               <Stepper stage={m.live.stage} failed={m.live.status === "failed"} />
-              <Preview meetingId={m.id} live={m.live} />
-              {(Boolean(m.live.transcript?.length) || m.live.interim_transcript) && (
-                <section aria-label="Live transcript">
-                  <h3>Live transcript</h3>
-                  <ol className="transcript">
-                    {(m.live.transcript ?? []).map((l, i) => (
-                      <li key={`${l.t}-${i}`}>
-                        <time>{fmtTime(l.t)}</time>
-                        <strong>{l.speaker}</strong>
-                        <span>{l.text}</span>
-                      </li>
-                    ))}
-                    {m.live.interim_transcript && (
-                      <li className="interim">
-                        <time>{fmtTime(m.live.interim_transcript.t)}</time>
-                        <strong>{m.live.interim_transcript.speaker}</strong>
-                        <span>{m.live.interim_transcript.text}</span>
-                      </li>
-                    )}
-                  </ol>
-                </section>
-              )}
-              <Log entries={m.live.logs} />
             </>
           ) : (
             <p className="muted">Starting the agent…</p>
@@ -225,12 +202,6 @@ export default function MeetingDetailPage() {
             </p>
           )}
           {m.status !== "missed" && <ReportTabs meeting={m} />}
-          {m.log.length > 0 && (
-            <details className="panel">
-              <summary>Activity log</summary>
-              <Log entries={m.log} />
-            </details>
-          )}
         </>
       )}
 

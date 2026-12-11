@@ -1,4 +1,3 @@
-export type AccountType = "person" | "organisation";
 export type AgentMode = "interviewer" | "business" | "general"; // general is legacy and disabled
 export type AgentAvatarMode = "interviewer" | "business";
 export type AgentVisualState = "idle" | "listening" | "speaking";
@@ -16,8 +15,7 @@ export interface User {
   id: number;
   name: string;
   email: string;
-  account_type: AccountType;
-  org_name: string | null;
+  account_type: "person";
 }
 
 export interface Agent {

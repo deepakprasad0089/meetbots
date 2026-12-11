@@ -13,7 +13,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
         </ul>
         <div className="who">
           <strong>{user?.name}</strong>
-          <span>{user?.account_type === "organisation" ? user.org_name : user?.email}</span>
+          <span>{user?.email}</span>
           <button className="link" onClick={signOut}>Sign out</button>
         </div>
       </nav>

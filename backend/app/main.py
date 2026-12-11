@@ -149,8 +149,6 @@ class SignUp(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
-    account_type: Literal["person", "organisation"] = "person"
-    org_name: str | None = Field(None, max_length=120)
 
 
 class Login(BaseModel):
@@ -159,7 +157,7 @@ class Login(BaseModel):
 
 
 def user_out(u: User) -> dict:
-    return {"id": u.id, "name": u.name, "email": u.email, "account_type": u.account_type, "org_name": u.org_name}
+    return {"id": u.id, "name": u.name, "email": u.email, "account_type": "person"}
 
 
 @app.post("/api/auth/signup", status_code=201)
@@ -167,11 +165,9 @@ def signup(body: SignUp, db: DB = Depends(get_db)):
     email = body.email.lower()
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(409, "An account with this email already exists. Log in instead")
-    if body.account_type == "organisation" and not (body.org_name or "").strip():
-        raise HTTPException(422, "Enter your organisation's name")
     u = User(
-        email=email, name=body.name.strip(), account_type=body.account_type,
-        org_name=(body.org_name or "").strip() or None, password_hash=hash_password(body.password),
+        email=email, name=body.name.strip(), account_type="person",
+        org_name=None, password_hash=hash_password(body.password),
     )
     db.add(u)
     db.commit()

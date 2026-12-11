@@ -165,11 +165,11 @@ class GeminiLiveTranscriber:
         pcm_bytes = ensure_pcm16_bytes(audio_bytes)
         if not pcm_bytes:
             return
-        print(
-            f"[AUDIO CHUNK] submitted={len(pcm_bytes)} bytes "
-            f"({len(pcm_bytes) // 2} samples)",
-            flush=True,
-        )
+        # print(
+        #     f"[AUDIO CHUNK] submitted={len(pcm_bytes)} bytes "
+        #     f"({len(pcm_bytes) // 2} samples)",
+        #     flush=True,
+        # )
         try:
             self._loop.call_soon_threadsafe(self._enqueue_audio_on_loop, pcm_bytes)
         except RuntimeError:

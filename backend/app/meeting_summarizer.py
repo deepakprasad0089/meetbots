@@ -9,7 +9,7 @@ from google import genai
 from google.genai import types
 
 
-DEFAULT_SUMMARY_MODEL = "gemini-3.5-flash"
+DEFAULT_SUMMARY_MODEL = "gemini-3.5-flash-lite"
 MAX_TRANSCRIPT_CHARS = 60_000
 
 JSON_SCHEMA = {

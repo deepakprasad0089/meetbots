@@ -14,6 +14,7 @@ services:
       MR_DATABASE_URL: sqlite:////app/backend/data/data.db
       MR_JOIN_MODE: ${MR_JOIN_MODE:-guest}
       MCP_SERVER_URL: http://mcp:8001/mcp
+      PULSE_SERVER: unix:/tmp/pulse/native
     volumes:
       - meetbots-data:/app/backend/data
       - google-profiles:/data/google-profiles

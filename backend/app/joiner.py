@@ -26,8 +26,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .audio_recorder import PulseAudioRecorder, WindowsAudioRecorder
-from .agent.graph import create_reply, is_invoked
-from .agent.voice import GeminiLiveSpeaker
+from .agent.graph import create_reply, is_invoked, is_invocation_prefix
+from .agent.voice import GeminiTTSSpeaker
 from .transcription.gemini_live import GeminiLiveTranscriber
 from .participant_tracker import ParticipantTracker
 
@@ -291,14 +291,63 @@ def _watch(page: Page, s: Session) -> str:
     transcriber = None
     recorder = None
     speaker_service = None
-    reply_queue: queue.Queue[dict | None] = queue.Queue(maxsize=8)
+    reply_queue: queue.Queue[dict | None] = queue.Queue(maxsize=32)
+    reply_busy = threading.Event()
     reply_shutdown = threading.Event()
     reply_thread = None
+    pending_wake: tuple[str, str, float] | None = None
+    interview_state = {"active": False, "turn": 0}
+    interview_lock = threading.Lock()
+    speech_timer_lock = threading.Lock()
+    speech_timer: threading.Timer | None = None
+    speech_timer_generation = 0
     audio_started = False
     capture_errors = 0
 
+    def speech_finished():
+        nonlocal speech_timer, speech_timer_generation
+        with speech_timer_lock:
+            speech_timer_generation += 1
+            timer = speech_timer
+            speech_timer = None
+            if timer:
+                timer.cancel()
+            was_busy = reply_busy.is_set()
+            reply_busy.clear()
+        if was_busy:
+            s.log("Gemini TTS speech finished")
+
+    def speech_timed_out(generation: int):
+        nonlocal speech_timer
+        with speech_timer_lock:
+            if generation != speech_timer_generation:
+                return
+            speech_timer = None
+            reply_busy.clear()
+        s.log("Gemini TTS completion timed out; interviewer is ready for the next turn", "warn")
+
+    def arm_speech_timeout(answer: str):
+        nonlocal speech_timer, speech_timer_generation
+        delay = min(45.0, max(12.0, len(answer.split()) * 0.5 + 5.0))
+        with speech_timer_lock:
+            if speech_timer:
+                speech_timer.cancel()
+            speech_timer_generation += 1
+            generation = speech_timer_generation
+            speech_timer = threading.Timer(delay, speech_timed_out, args=(generation,))
+            speech_timer.daemon = True
+            speech_timer.start()
+
+    def cancel_speech_timeout():
+        nonlocal speech_timer, speech_timer_generation
+        with speech_timer_lock:
+            speech_timer_generation += 1
+            if speech_timer:
+                speech_timer.cancel()
+                speech_timer = None
+
     def on_transcript(event):
-        nonlocal utterance_start
+        nonlocal utterance_start, pending_wake
         event_type = event.get("type")
         message = event.get("text", "")
         timestamp = event.get("timestamp")
@@ -331,15 +380,67 @@ def _watch(page: Page, s: Session) -> str:
                 is_final=True,
             ):
                 s.log(f"Transcript: {message}")
+                question = message
+                invoked = is_invoked(question, s.agent_name)
+                if not invoked and is_invocation_prefix(message, s.agent_name):
+                    pending_wake = (speaker, message, now)
+                    return
+                if pending_wake:
+                    wake_speaker, wake_text, wake_time = pending_wake
+                    pending_wake = None
+                    if speaker == wake_speaker and now - wake_time <= 5:
+                        question = f"{wake_text}, {message}"
+                        invoked = is_invoked(question, s.agent_name)
                 if (
-                    speaker not in {s.agent_name, "Bot", "Agent"}
-                    and s.can_speak
-                    and s.behavior == "active"
-                    and is_invoked(message, s.agent_name)
+                    speaker in {s.agent_name, "Bot", "Agent"}
+                    or not s.can_speak
+                    or s.behavior != "active"
                 ):
+                    return
+
+                if s.agent_mode == "interviewer":
+                    interview_start = False
+                    greeting = re.match(
+                        r"^\s*(?:hi|hello|hey|good morning|good afternoon|good evening)\b",
+                        message,
+                        re.I,
+                    )
+                    with interview_lock:
+                        if not interview_state["active"] and greeting:
+                            interview_state["active"] = True
+                            interview_state["turn"] = 0
+                            interview_start = True
+                        interview_active = interview_state["active"]
+                        interview_turn = interview_state["turn"]
+                    if interview_active:
+                        if reply_busy.is_set():
+                            s.log("Agent is responding; it will continue after this answer", "warn")
+                            return
+                        item = {
+                            "question": message,
+                            "speaker": speaker,
+                            "interview": True,
+                            "interview_turn": interview_turn,
+                            "interview_start": interview_start,
+                        }
+                        try:
+                            reply_queue.put_nowait(item)
+                            if interview_start:
+                                s.log("Interviewer mode started from the participant greeting")
+                        except queue.Full:
+                            s.log("Interviewer is catching up; this transcript segment was skipped", "warn")
+                    return
+
+                if invoked:
+                    if reply_busy.is_set():
+                        s.log("Agent is responding; wait for its reply before asking another question", "warn")
+                        return
+                    reply_busy.set()
                     try:
-                        reply_queue.put_nowait({"question": message, "speaker": speaker})
+                        reply_queue.put_nowait({"question": question, "speaker": speaker})
+                        s.log(f"Agent invoked by {speaker}")
                     except queue.Full:
+                        reply_busy.clear()
                         s.log("Agent is busy; skipping this utterance", "warn")
         elif event_type == "assistant" and message:
             if s.add_transcript(
@@ -392,9 +493,25 @@ def _watch(page: Page, s: Session) -> str:
                     participant_tracker.start()
 
                     if s.can_speak and s.behavior == "active":
-                        speaker_service = GeminiLiveSpeaker(on_error=lambda msg: s.log(f"Gemini Live speech: {msg}", "warn"))
+                        def speech_error(message: str):
+                            s.log(f"Gemini TTS: {message}", "warn")
+                            speech_finished()
+
+                        speaker_service = GeminiTTSSpeaker(
+                            on_error=speech_error,
+                            on_done=speech_finished,
+                            on_audio=lambda size, rate: s.log(
+                                f"Gemini TTS audio played ({size} bytes at {rate} Hz)"
+                            ),
+                        )
 
                         def answer_worker():
+                            try:
+                                speaker_service.start()
+                                s.log("Gemini TTS speech output ready")
+                            except Exception as exc:
+                                s.log(f"Gemini TTS startup failed: {exc}", "warn")
+
                             while not s.stop.is_set() and not reply_shutdown.is_set():
                                 try:
                                     item = reply_queue.get(timeout=0.5)
@@ -402,6 +519,29 @@ def _watch(page: Page, s: Session) -> str:
                                     continue
                                 if item is None:
                                     break
+                                if item.get("interview"):
+                                    # Gemini Live STT can split one answer into several finals.
+                                    # Wait briefly for the utterance to settle, then ask once.
+                                    last_piece = time.monotonic()
+                                    while not reply_shutdown.is_set():
+                                        remaining = 1.0 - (time.monotonic() - last_piece)
+                                        if remaining <= 0:
+                                            break
+                                        try:
+                                            piece = reply_queue.get(timeout=remaining)
+                                        except queue.Empty:
+                                            break
+                                        if piece is None:
+                                            reply_shutdown.set()
+                                            break
+                                        if piece.get("interview") and piece.get("speaker") == item.get("speaker"):
+                                            item["question"] = f"{item['question']} {piece['question']}"
+                                            last_piece = time.monotonic()
+                                    if reply_shutdown.is_set():
+                                        break
+                                    if reply_busy.is_set():
+                                        continue
+                                    reply_busy.set()
                                 context = "\n".join(
                                     f"{entry['speaker']}: {entry['text']}"
                                     for entry in s.transcript[-12:]
@@ -417,17 +557,28 @@ def _watch(page: Page, s: Session) -> str:
                                         "meeting_instructions": s.meeting_instructions,
                                         "question": item["question"],
                                         "transcript": context,
+                                        "interview_active": item.get("interview", False),
+                                        "interview_turn": item.get("interview_turn", 0),
                                     }))
                                     if reply_shutdown.is_set():
+                                        reply_busy.clear()
                                         break
                                     if not answer:
+                                        reply_busy.clear()
                                         continue
                                     if not speaker_service._running:
                                         speaker_service.start()
                                     s.add_transcript(answer, speaker=s.agent_name)
                                     s.log(f"{s.agent_name}: {answer}")
-                                    speaker_service.speak(answer)
+                                    if item.get("interview"):
+                                        with interview_lock:
+                                            interview_state["turn"] += 1
+                                    arm_speech_timeout(answer)
+                                    if not speaker_service.speak(answer):
+                                        speech_finished()
+                                        s.log("Gemini TTS speech was not queued", "warn")
                                 except Exception as exc:
+                                    reply_busy.clear()
                                     s.log(f"Agent response failed: {exc}", "warn")
 
                         reply_thread = threading.Thread(
@@ -545,6 +696,8 @@ def _watch(page: Page, s: Session) -> str:
                 transcriber.stop()
 
         reply_shutdown.set()
+        cancel_speech_timeout()
+        reply_busy.clear()
         if reply_thread and reply_thread.is_alive():
             with contextlib.suppress(queue.Full):
                 reply_queue.put_nowait(None)

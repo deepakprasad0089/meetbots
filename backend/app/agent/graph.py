@@ -22,6 +22,8 @@ class ReplyState(TypedDict, total=False):
     meeting_instructions: str
     question: str
     transcript: str
+    interview_active: bool
+    interview_turn: int
     invoked: bool
     passages: list[str]
     answer: str
@@ -37,17 +39,36 @@ def is_invoked(text: str, agent_name: str) -> bool:
         if not name:
             continue
         escaped = re.escape(name)
-        if re.match(rf"^\s*{escaped}\b", clean, re.I):
+        # A greeting can invoke the agent on its own.
+        if re.fullmatch(rf"(?:hey|hi|hello)\s+{escaped}[.!?]?", clean, re.I):
             return True
-        if re.search(rf"\b(?:hey|hi|hello|okay|ok)\s+{escaped}\b", clean, re.I):
+        # Otherwise require a direct address at the start, so mentioning "test"
+        # or "agent" later in a sentence doesn't queue a response.
+        if re.match(rf"^\s*(?:hey|hi|hello)\s+{escaped}\b\s*[,!:?]?\s+\S+", clean, re.I):
             return True
-        if re.search(rf"\b{escaped}\s*[,!:?]", clean, re.I):
+        if re.match(rf"^\s*{escaped}\s*[,!:?]\s*\S+", clean, re.I):
+            return True
+        if re.match(
+            rf"^\s*{escaped}\s+(?:can|could|would|please|ask|tell|explain|give|start|begin|what|who|why|how|next|take|do|are|is|hello|hi)\b",
+            clean,
+            re.I,
+        ):
             return True
     return False
 
 
+def is_invocation_prefix(text: str, agent_name: str) -> bool:
+    """Recognize a wake word that STT may emit as a separate final segment."""
+    clean = re.sub(r"[\s,!:?.]+$", "", (text or "").strip()).lower()
+    names = {agent_name.strip().lower(), "bot", "assistant", "agent"}
+    return clean in names or any(clean == f"{greeting} {name}" for name in names for greeting in ("hey", "hi", "hello"))
+
+
 async def _gate(state: ReplyState) -> dict:
-    return {"invoked": is_invoked(state.get("question", ""), state.get("agent_name", "Agent"))}
+    return {
+        "invoked": state.get("interview_active", False)
+        or is_invoked(state.get("question", ""), state.get("agent_name", "Agent"))
+    }
 
 
 async def _retrieve(state: ReplyState) -> dict:
@@ -70,6 +91,17 @@ async def _retrieve(state: ReplyState) -> dict:
 async def _respond(state: ReplyState) -> dict:
     client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
     evidence = "\n\n".join(state.get("passages", [])) or "No matching PDF passage was found."
+    if state.get("mode") == "interviewer" and state.get("interview_active"):
+        task = (
+            "The candidate has just greeted you. Briefly introduce yourself and ask one clear first interview question."
+            if state.get("interview_turn", 0) == 0
+            else "Respond briefly to the candidate's latest answer, then ask exactly one relevant next interview question. "
+                 "Keep the interview moving one question at a time."
+        )
+        task += " Do not repeat a question already asked in the recent transcript."
+    else:
+        task = "Give a concise, natural spoken answer (one to three sentences). Use the PDF when relevant."
+
     prompt = f"""You are {state.get('agent_name', 'the meeting agent')}, a spoken participant in a live meeting.
 Role: {state.get('role', '')}
 Mode: {state.get('mode', 'general')}
@@ -83,11 +115,12 @@ Recent meeting transcript:
 PDF evidence retrieved for this agent:
 {evidence}
 
-Give a concise, natural spoken answer (one to three sentences). Use the PDF when relevant.
+Task: {task}
+Use the PDF when relevant.
 Do not invent facts from the PDF. If its evidence does not answer the question, say so briefly
 and answer only from reliable general knowledge. Do not announce that you are an AI unless asked."""
     response = await client.aio.models.generate_content(
-        model=os.environ.get("MR_AGENT_MODEL", "gemini-3.5-flash"),
+        model=os.environ.get("MR_AGENT_MODEL", "gemini-3.5-flash-lite"),
         contents=prompt,
     )
     answer = (response.text or "").strip()

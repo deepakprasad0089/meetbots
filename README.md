@@ -47,12 +47,13 @@ The frontend is available on port `5173` by default. The backend and browser des
 
 ## Screenshots
 
-Add screenshots of the running app in `docs/images/` and update these paths:
+<img src="docs/images/agents_window.png" alt="Agents tab" width="700">
 
-<!-- Add screenshots here, for example:
-![MeetBots dashboard](docs/images/dashboard.png)
-![Meeting status and report](docs/images/meeting-report.png)
--->
+<img src="docs/images/config_bot.png" alt="Bot creation" width="700">
+
+<img src="docs/images/meeting_window.png" alt="Meeting tab" width="700">
+
+
 
 ## Features
 
